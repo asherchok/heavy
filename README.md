@@ -28,7 +28,7 @@ is a newer version, which you can turn off in its settings.
 
 ## Install
 
-> The first release isn't out yet. Until then, [build it yourself](#build-it-yourself).
+> Heavy is in beta. If something goes wrong, [open an issue](https://github.com/asherchok/heavy/issues).
 
 Heavy works with several [coding agents](#coding-agents), and you choose which.
 

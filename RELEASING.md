@@ -7,7 +7,7 @@ All systems share one version number.
 3. GitHub tests everything and builds each system, then waits for the owner to approve.
 4. Once approved, it signs the Mac downloads, has Apple notarize them and publishes the release.
 
-If anything fails, nothing is published. To try it all without publishing, run the Release workflow by hand from the
+Versions below 1.0 are titled as a beta. If anything fails, nothing is published. To try it all without publishing, run the Release workflow by hand from the
 Actions tab.
 
 ## Secrets

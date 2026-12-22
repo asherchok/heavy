@@ -155,5 +155,11 @@ jobs:
           curl -fsSL https://github.com/asherchok/heavy/releases/latest/download/get.sh | sh
           ```
           N
-          gh release create "$GITHUB_REF_NAME" heavy-* Heavy.dmg get.sh SHA256SUMS --verify-tag --title "Heavy ${GITHUB_REF_NAME#v}" \
+          beta=
+          # Not marked as a pre-release: the download links and the app's update check would skip it.
+          case "$GITHUB_REF_NAME" in v0.*)
+            beta=' (beta)'
+            printf '\nHeavy is in beta. If something goes wrong, please open an issue.\n' >> ../notes.md ;;
+          esac
+          gh release create "$GITHUB_REF_NAME" heavy-* Heavy.dmg get.sh SHA256SUMS --verify-tag --title "Heavy ${GITHUB_REF_NAME#v}$beta" \
             --notes-file ../notes.md --generate-notes
