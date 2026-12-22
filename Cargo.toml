@@ -1,0 +1,15 @@
+[package]
+name = "heavy"
+version = "0.9.7"
+edition = "2021"
+description = "A resource manager that decides when memory-hungry AI agent jobs may run"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] } # keeps the user's settings in their order
+
+[profile.release]
+strip = true

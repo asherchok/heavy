@@ -1,0 +1,1366 @@
+"""Uses tiny dummy jobs, a throwaway queue and simulated memory readings.
+
+Run everything:  ./run_tests.sh      One group:  python3 test_heavy.py Races
+"""
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+HEAVY = os.path.join(HERE, "target", "release", "heavy")
+HOOK = [HEAVY, "hook"]
+
+
+class Base(unittest.TestCase):
+    knobs = {}
+
+    def setUp(self):
+        self.dir = os.path.realpath(tempfile.mkdtemp(prefix="heavytest"))
+        self.log = os.path.join(self.dir, "log")
+        self.avail = os.path.join(self.dir, "avail")
+        self.memory(20)
+        self.env = {k: v for k, v in os.environ.items() if k != "HEAVY_TICKET"}
+        self.env.update(HEAVY_HOME=self.dir + "/h", HEAVY_FAKE_AVAIL=self.avail, HEAVY_POLL="0.2",
+                        HEAVY_TOGETHER="1", CLAUDE_CODE_SESSION_ID="s1", **self.knobs)
+        self.procs = []
+
+    def tearDown(self):
+        for j in self.status()["active"]:
+            self.cli("cancel", str(j["id"]), "--user-said-so")
+        for p in self.procs:
+            try:
+                p.communicate(timeout=15)  # let it stop its job first
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.communicate()
+        shutil.rmtree(self.dir)
+
+    def memory(self, gb, level=1):
+        with open(self.avail + ".new", "w") as f:
+            f.write("%s %s" % (gb, level))
+        os.rename(self.avail + ".new", self.avail)
+
+    def start(self, *args, session="s1", **kw):
+        p = subprocess.Popen([HEAVY] + list(args), env=dict(self.env, CLAUDE_CODE_SESSION_ID=session),
+                             cwd=self.dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             universal_newlines=True, **kw)
+        self.procs.append(p)
+        return p
+
+    def cli(self, *args, **kw):
+        p = self.start(*args, **kw)
+        out, err = p.communicate(timeout=60)
+        return p.returncode, out, err
+
+    def status(self):
+        return json.loads(self.cli("status", "--json")[1])
+
+    def job(self, jid):
+        s = self.status()
+        return next((j for j in s["active"] + s["recent"] if j["id"] == jid), None)
+
+    def until(self, fn, what, timeout=30):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if fn():
+                return
+            time.sleep(0.1)
+        self.fail("timed out waiting for: " + what)
+
+    def state(self, jid, state):
+        self.until(lambda: (self.job(jid) or {}).get("state") == state, "#%d %s" % (jid, state))
+
+    def work(self, tag, secs=0.4):
+        return ["bash", "-c", "echo +%s >> '%s'; sleep %s; echo -%s >> '%s'" % (
+            tag, self.log, secs, tag, self.log)]
+
+    def lines(self):
+        if not os.path.exists(self.log):
+            return []
+        with open(self.log) as f:
+            return f.read().split()
+
+
+class Races(Base):
+    def test_simultaneous_jobs_never_overlap(self):
+        ps = [self.start("run", "--mem", "1G", "--", *self.work("j%d" % i), session="s%d" % i)
+              for i in range(8)]
+        for p in ps:
+            p.communicate(timeout=60)
+            self.assertEqual(p.returncode, 0)
+        out = self.lines()
+        self.assertEqual(len(out), 16)
+        for a, b in zip(out[::2], out[1::2]):
+            self.assertEqual((a[0], b[0], a[1:]), ("+", "-", b[1:]))
+
+
+class Joining(Base):
+    def test_jobs_joining_while_others_check_are_not_dropped(self):
+        self.env["HEAVY_POLL"] = "0.05"
+        for i in range(14):
+            self.start("run", "--mem", "1G", "--", "true", session="s%d" % i)
+            time.sleep(0.01)
+        self.assertEqual([p.wait(timeout=60) for p in self.procs], [0] * 14)
+
+
+class Order(Base):
+    def test_first_come_first_served_then_bump(self):
+        self.start("run", "--", "sleep", "3")
+        self.state(1, "running")
+        for i, t in enumerate("abc", 2):
+            self.start("run", "--", *self.work(t, 0.1))
+            self.state(i, "queued")
+        self.assertEqual(self.cli("bump", "4")[0], 0)
+        self.until(lambda: len(self.lines()) == 6, "all jobs")
+        self.assertEqual([x for x in self.lines() if x[0] == "+"], ["+c", "+a", "+b"])
+
+    def test_big_job_that_fits_is_not_overtaken(self):
+        self.start("run", "--", "sleep", "2")
+        self.state(1, "running")
+        self.start("run", "--mem", "13G", "--", *self.work("big", 0.1))
+        self.state(2, "queued")
+        self.start("run", "--mem", "1G", "--", *self.work("small", 0.1))
+        self.until(lambda: len(self.lines()) == 4, "both jobs")
+        self.assertEqual(self.lines()[0], "+big")
+
+
+class Update(Base):
+    def test_waiting_jobs_switch_to_a_new_version(self):
+        import shutil
+        mine = self.dir + "/heavy"
+        shutil.copy(HEAVY, mine)
+        self.start("run", "--", "sleep", "6")
+        self.state(1, "running")
+        with open(self.dir + "/err", "w") as err:
+            p = subprocess.Popen([mine, "run", "--", *self.work("waited", 0.1)], env=dict(self.env, HEAVY_SESSION="w"),
+                                 cwd=self.dir, stdin=subprocess.DEVNULL, stderr=err)
+        self.procs.append(p)
+        self.state(2, "queued")
+        # The "update" notes that it was used, then hands over to the real thing.
+        with open(self.dir + "/new", "w") as f:
+            f.write('#!/bin/bash\necho "$@" >> "%s/used"\nexec "%s" "$@"\n' % (self.dir, HEAVY))
+        os.chmod(self.dir + "/new", 0o755)
+        os.rename(self.dir + "/new", mine)
+        self.assertEqual(p.wait(timeout=30), 0)
+        self.assertEqual(self.lines(), ["+waited", "-waited"])
+        with open(self.dir + "/used") as f:
+            self.assertEqual(f.read(), "carry-on 2\n")
+        self.assertEqual(self.cli("carry-on", "2")[0], 2)  # nobody else may
+
+
+class Crashes(Base):
+    def test_exit_code_and_output_pass_through(self):
+        code, out, _ = self.cli("run", "--", "bash", "-c", "echo hello; exit 7")
+        self.assertEqual((code, out), (7, "hello\n"))
+
+    def test_missing_program(self):
+        self.assertEqual(self.cli("run", "--", "no-such-program-x")[0], 127)
+        self.assertEqual(self.job(1)["state"], "failed")
+
+    def test_killed_waiter_is_skipped(self):
+        self.start("run", "--", "sleep", "2")
+        self.state(1, "running")
+        w = self.start("run", "--", *self.work("dead"))
+        self.state(2, "queued")
+        w.kill()
+        w.wait()
+        self.assertEqual(self.cli("run", "--", *self.work("next", 0.1))[0], 0)
+        self.assertEqual(self.lines(), ["+next", "-next"])
+        self.assertEqual(self.job(2)["state"], "lost")
+        self.assertEqual(self.cli("resume", "2")[0], 0)
+        self.assertEqual(self.lines()[-1], "-dead")
+
+    def test_killed_wrapper_keeps_slot_while_job_lives(self):
+        w = self.start("run", "--", *self.work("orphan", 3))
+        self.until(lambda: self.lines() and self.job(1)["family"] != "{}", "job tracked")
+        w.kill()
+        w.wait()
+        self.assertEqual(self.cli("run", "--", *self.work("after", 0.1))[0], 0)
+        self.assertEqual(self.lines(), ["+orphan", "-orphan", "+after", "-after"])
+
+    def test_terminating_wrapper_stops_the_job(self):
+        w = self.start("run", "--", "bash", "-c", "sleep 300 & echo $! > '%s'; wait" % self.log)
+        self.until(self.lines, "job started")
+        pid = int(self.lines()[0])
+        w.send_signal(signal.SIGTERM)
+        w.wait(timeout=20)
+        with self.assertRaises(OSError):
+            os.kill(pid, 0)
+        self.assertEqual(self.job(1)["state"], "cancelled")
+
+
+class Leftovers(Base):
+    knobs = {"HEAVY_LINGER_MB": "0.1", "HEAVY_LINGER": "600"}
+
+    def test_leftover_child_holds_slot(self):
+        code, _, err = self.cli("run", "--", "bash", "-c",
+                                "(sleep 8; echo gone >> '%s') >/dev/null 2>&1 & sleep 0.5" % self.log)
+        self.assertEqual(code, 0)
+        self.assertIn("left processes", err)
+        self.assertRegex(err, r"\((bash|sleep) \d+")
+        self.assertEqual(self.job(1)["state"], "lingering")
+        self.assertEqual(self.cli("run", "--", *self.work("next", 0.1))[0], 0)
+        self.assertEqual(self.lines(), ["gone", "+next", "-next"])
+
+
+class Together(Base):
+    # The other tests load the processor, so only BusyProcessor checks that rule.
+    knobs = {"HEAVY_STAGGER": "0.5", "HEAVY_PARK": "60", "HEAVY_TOGETHER_CPU": "1000"}
+
+    def setUp(self):
+        super().setUp()
+        self.env["HEAVY_TOGETHER"] = "3"
+
+    def begin(self, folder, mem, *args, secs="30"):
+        """Submit a job from its own folder."""
+        path = os.path.join(self.dir, folder)
+        os.makedirs(path, exist_ok=True)
+        here, self.dir = self.dir, path
+        try:
+            return self.start("run", "--mem", mem, "--name", folder, *args, "--", "sleep", secs, session=folder)
+        finally:
+            self.dir = here
+
+    def stays_waiting(self, jid, reason):
+        self.until(lambda: reason in (self.job(jid) or {}).get("note", ""), "#%d held back: %s" % (jid, reason))
+        time.sleep(1)
+        self.assertEqual(self.job(jid)["state"], "queued")
+
+    def test_a_small_job_slips_ahead_only_if_it_delays_nobody(self):
+        self.memory(32)
+        self.begin("a", "2G")
+        self.state(1, "running")
+        self.begin("a", "3G", "--again", secs="1.5")  # has to wait: same folder
+        self.state(2, "queued")
+        self.begin("huge", "9G")
+        self.begin("b", "1G")
+        self.state(4, "running")
+        self.assertEqual(self.job(2)["state"], "queued")
+        self.state(3, "running")
+        self.begin("c", "1G")
+        self.stays_waiting(5, "waiting ahead")  # three at most
+        self.cli("cancel", "1", session="a")
+        self.state(2, "running")  # its turn came before c's
+
+    def test_small_jobs_pair_up_unless_that_could_delay_a_big_one(self):
+        self.env.update(HEAVY_PARK="1", HEAVY_SETTLE="0.5")
+        self.memory(15)
+        self.assertEqual(self.begin("big", "20G").wait(timeout=20), 75)
+        self.start("resume", "1", session="big")
+        self.state(1, "queued")
+        self.begin("a", "1G")
+        self.state(2, "running")
+        self.memory(23.5)  # room for the big one as soon as "a" ends
+        self.begin("b", "1G")
+        self.stays_waiting(3, "a bigger job ahead gets the next chance")
+        self.memory(15)  # no room for it either way
+        self.state(3, "running")
+
+    def test_runs_side_by_side_up_to_the_limit(self):
+        self.memory(30)
+        for i, f in enumerate("abc", 1):
+            self.begin(f, "1G")
+            self.state(i, "running")
+        self.begin("d", "1G")
+        self.stays_waiting(4, "3 jobs at most")
+        self.cli("cancel", "1", "--user-said-so")
+        self.state(4, "running")
+
+    def test_takes_turns_unless_memory_clearly_allows(self):
+        # 9 + 9 GB and 4 to spare fits in 24, but not if both first-time estimates turn out 50% too low.
+        self.memory(24)
+        self.begin("a", "9G", secs="3")
+        self.state(1, "running")
+        self.begin("b", "9G", secs="0.1")
+        self.stays_waiting(2, "not clearly enough memory")
+        self.state(2, "done")  # then takes its turn
+        self.begin("a", "9G", secs="3")
+        self.state(3, "running")
+        self.begin("b", "9G", secs="0.1")
+        self.state(4, "done")  # both have run before, so their figures are trusted
+        self.assertEqual(self.job(3)["state"], "running")
+
+    def test_nothing_joins_a_job_that_outgrows_its_estimate(self):
+        self.env["HEAVY_CALM"] = "4"
+        self.memory(30)
+        grow = "import time; a = bytearray(120 << 20); a[::4096] = b'x' * len(a[::4096]); time.sleep(20)"
+        self.start("run", "--mem", "50M", "--", "/usr/bin/python3", "-c", grow, session="liar")
+        self.state(1, "running")
+        self.until(lambda: self.job(1)["peak"] > 100, "it outgrowing its estimate")
+        self.begin("b", "1G")
+        self.stays_waiting(2, "still growing")
+        self.state(2, "running")  # once it has settled
+        self.assertEqual(self.job(1)["state"], "running")
+
+    def test_a_known_command_need_not_be_watched(self):
+        self.env["HEAVY_STAGGER"] = "30"
+        self.memory(30)
+        self.begin("a", "1G", secs="4")
+        self.state(1, "done")
+        self.begin("a", "1G", secs="4")
+        self.state(2, "running")
+        self.begin("b", "1G")
+        self.state(3, "running")  # at once: what #2 needs is known
+        self.begin("c", "1G")
+        self.stays_waiting(4, "show what it needs")  # b is new here
+
+    def test_same_folder_takes_turns(self):
+        self.begin("a", "1G")
+        self.state(1, "running")
+        self.begin("a", "1G", "--again")
+        self.stays_waiting(2, "same folder")
+        self.begin("a", "1G", "--again", "--independent")
+        self.state(3, "running")
+
+    def test_performance_tests_run_alone(self):
+        self.begin("a", "1G", secs="4")
+        self.state(1, "running")
+        self.begin("perf", "1G", "--exclusive")
+        self.stays_waiting(2, "runs alone")
+        self.begin("c", "1G")
+        self.state(2, "running")
+        self.stays_waiting(3, "runs alone")
+
+    def test_user_can_go_back_to_one_at_a_time(self):
+        self.assertEqual(self.cli("together", "1")[0], 0)
+        self.begin("a", "1G")
+        self.state(1, "running")
+        self.begin("b", "1G")
+        self.stays_waiting(2, "one job at a time")
+
+
+class BusyProcessor(Together):
+    knobs = {"HEAVY_STAGGER": "0.5", "HEAVY_PARK": "60"}
+
+    def test_busy_processor_takes_turns(self):
+        # Uses no memory, and stops by itself after 15 seconds whatever happens.
+        burn = "for i in {1..%d}; do (while [ $SECONDS -lt 15 ]; do :; done) & done; wait" % os.cpu_count()
+        self.start("run", "--mem", "1G", "--", "bash", "-c", burn, session="hot")
+        self.state(1, "running")
+        time.sleep(1)
+        self.begin("b", "1G")
+        self.state(2, "running")  # two may share it
+        self.begin("c", "1G")
+        self.stays_waiting(3, "processor is busy")
+
+
+for _name in [n for n in dir(Together) if n.startswith("test_")]:
+    setattr(BusyProcessor, _name, None)
+
+
+class Off(Base):
+    def test_jobs_start_at_once_and_each_session_is_told_once(self):
+        self.memory(1)  # nothing would fit
+        waiting = self.start("run", "--mem", "8G", "--", *self.work("waited", 0.1))
+        self.state(1, "queued")
+        self.assertEqual(self.cli("off")[0], 2)  # an agent can't decide this
+        self.assertEqual(self.cli("off", "--user-said-so")[0], 0)
+        waiting.communicate(timeout=20)
+        self.assertEqual((waiting.returncode, self.lines()), (0, ["+waited", "-waited"]))
+        told = [self.cli("run", "--mem", "8G", "--", "sh", "-c", "exit 5", session=s) for s in ("s1", "s1", "s2")]
+        self.assertEqual([c for c, _, _ in told], [5, 5, 5])
+        self.assertEqual(["is turned off" in e for _, _, e in told], [True, False, True])
+        self.assertIn("Heavy is OFF", self.cli("status")[1])
+        self.assertEqual(self.cli("on")[0], 0)
+        self.start("run", "--mem", "8G", "--", "true")
+        self.state(2, "queued")
+
+    def test_opening_the_app_undoes_only_the_apps_own_switch(self):
+        off = lambda: "Heavy is OFF" in self.cli("status")[1]
+        self.cli("off", "--user-said-so")
+        self.cli("on", "--app-opened")
+        self.assertTrue(off())
+        self.cli("off", "--until-app-opens", "--user-said-so")
+        self.assertTrue(off())
+        self.cli("on", "--app-opened")
+        self.assertFalse(off())
+        self.assertEqual(self.cli("on")[0], 0)  # already on
+
+
+class Install(Base):
+    """Everything happens in a pretend home folder."""
+    RULES = "# My rules\n\nBe brief.\n"
+    SETTINGS = ('{\n  "zeta": 1,\n  "hooks": {\n    "PreToolUse": [\n      {\n        "matcher": "Bash",\n        "hooks": [\n'
+                '          {\n            "type": "command",\n            "command": "caf\u00e9.sh"\n          }\n        ]\n      }\n    ]\n  },\n'
+                '  "alpha": 1.50\n}\n')
+
+    def setUp(self):
+        super().setUp()
+        self.home = self.dir + "/home"
+        self.claude = self.home + "/.claude"
+        os.makedirs(self.claude)
+        self.env["HOME"] = self.home
+        self.env.pop("CLAUDE_CONFIG_DIR", None)
+
+    def put(self, name, text):
+        with open(self.claude + "/" + name, "w") as f:
+            f.write(text)
+
+    def read(self, name):
+        path = self.claude + "/" + name
+        if not os.path.exists(path):
+            return None
+        with open(path) as f:
+            return f.read()
+
+    def installed(self):
+        return os.path.exists(self.home + "/.local/bin/heavy")
+
+    def uninstall(self, *args):
+        return self.cli("uninstall", "--user-said-so", *args)
+
+    def test_round_trip_leaves_the_users_files_as_they_were(self):
+        self.put("CLAUDE.md", self.RULES)
+        self.put("settings.json", self.SETTINGS)
+        self.cli("run", "--", "true")
+        self.assertEqual(self.cli("install")[0], 0)
+        rules, settings = self.read("CLAUDE.md"), self.read("settings.json")
+        self.assertTrue(rules.startswith(self.RULES))
+        self.assertIn("Always call it \"Heavy\"", rules)
+        self.assertNotIn("{GB}", rules)
+        self.assertEqual(list(json.loads(settings)), ["zeta", "hooks", "alpha"])
+        self.assertEqual(len(json.loads(settings)["hooks"]["PreToolUse"]), 2)
+        self.assertEqual(self.cli("install")[0], 0)  # again changes nothing
+        self.assertEqual((self.read("CLAUDE.md"), self.read("settings.json")), (rules, settings))
+        self.assertTrue(self.installed())
+        self.assertEqual(self.uninstall()[0], 0)
+        self.assertEqual(self.read("CLAUDE.md").strip(), self.RULES.strip())
+        self.assertEqual(json.loads(self.read("settings.json")), json.loads(self.SETTINGS))
+        self.assertIn("caf\u00e9.sh", self.read("settings.json"))
+        self.assertFalse(self.installed())
+        self.assertTrue(os.path.exists(self.dir + "/h/queue.db"))
+        self.assertEqual(self.uninstall()[0], 0)  # nothing left to do
+
+    def test_fresh_setup_and_deleting_everything(self):
+        self.cli("run", "--", "true")
+        self.assertEqual(self.cli("install")[0], 0)
+        self.assertEqual(self.uninstall("--delete-data")[0], 0)
+        self.assertEqual((self.read("CLAUDE.md"), json.loads(self.read("settings.json"))), (None, {}))
+        self.assertFalse(os.path.exists(self.dir + "/h/queue.db"))
+
+    def test_older_setup_is_replaced_in_place(self):
+        self.put("CLAUDE.md", "# Heavy is the resource manager on this Mac\n\nold words\n## part\nmore\n\n" + self.RULES)
+        old = {"type": "command", "command": '[ -x "$HOME/.local/bin/heavy" ] && "$HOME/.local/bin/heavy" hook || true'}
+        self.put("settings.json", json.dumps({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [old]}]}}))
+        self.cli("install")
+        self.assertNotIn("old words", self.read("CLAUDE.md"))
+        self.assertTrue(self.read("CLAUDE.md").endswith(self.RULES))
+        self.assertEqual(self.read("CLAUDE.md").count("# Heavy is the resource manager"), 1)
+        groups = json.loads(self.read("settings.json"))["hooks"]["PreToolUse"]
+        self.assertEqual([g["matcher"] for g in groups], ["Bash|mcp__Claude_Code_iOS_Simulator__control"])
+        self.uninstall()
+        self.assertEqual(self.read("CLAUDE.md"), self.RULES)
+
+    def test_unreadable_settings_change_nothing(self):
+        self.put("CLAUDE.md", self.RULES)
+        self.put("settings.json", "{ oops")
+        code, _, err = self.cli("install")
+        self.assertNotEqual(code, 0)
+        self.assertIn("isn't valid JSON", err)
+        self.assertEqual((self.read("CLAUDE.md"), self.read("settings.json"), self.installed()), (self.RULES, "{ oops", False))
+
+    def test_linked_files_stay_linked(self):
+        with open(self.dir + "/dotfile.md", "w") as f:
+            f.write(self.RULES)
+        os.symlink(self.dir + "/dotfile.md", self.claude + "/CLAUDE.md")
+        self.cli("install")
+        self.assertTrue(os.path.islink(self.claude + "/CLAUDE.md"))
+        with open(self.dir + "/dotfile.md") as f:
+            self.assertIn("Heavy", f.read())
+
+    def test_uninstall_waits_for_jobs_and_for_the_user(self):
+        self.cli("install")
+        self.assertEqual(self.cli("uninstall")[0], 2)  # an agent can't decide this
+        self.start("run", "--name", "render", "--", "sleep", "30")
+        self.state(1, "running")
+        code, _, err = self.uninstall()
+        self.assertEqual(code, 2)
+        self.assertIn("#1 render", err)
+        self.assertTrue(self.installed())
+
+    def test_without_claude_code(self):
+        os.rmdir(self.claude)
+        code, _, err = self.cli("install")
+        self.assertEqual(code, 0)
+        self.assertIn("isn't set up here", err)
+        self.assertTrue(self.installed())
+        self.assertFalse(os.path.exists(self.claude))
+
+
+class Report(Base):
+    def report(self, *args):
+        code, out, err = self.cli("report", "--print", *args)
+        self.assertEqual(code, 0, err)
+        return out
+
+    def hook(self, command, session):
+        data = {"tool_name": "Bash", "session_id": session, "tool_input": {"command": command}}
+        subprocess.run(HOOK, input=json.dumps(data), env=self.env, stdout=subprocess.PIPE, universal_newlines=True, check=True)
+
+    def test_tells_the_story_in_order(self):
+        self.memory(5)
+        p = self.start("run", "--mem", "4G", "--", "sleep", "0.1")
+        self.until(lambda: "is waiting" in self.report(), "the wait to be logged")
+        self.memory(20)
+        p.communicate(timeout=20)
+        self.hook("cd /x && ./gradlew build", "ignored")
+        self.hook("xcodebuild test", "listened")
+        self.cli("run", "--", "bash", "-c", "true; xcodebuild -version; sleep 0", session="listened")
+        self.cli("run", "--", "/no/such/program")
+        text = self.report("--note", "It got **stuck**.")
+        steps = ["It got **stuck**.", "asked to run job #1 (`sleep`): 4.0 GB asked for", "job #1 (`sleep`) is waiting: 2.0 GB short",
+                 "job #1 (`sleep`) started: nothing else running", "job #1 (`sleep`) finished: exit code 0",
+                 "stopped from running `gradlew` directly", "stopped from running `xcodebuild` directly", "could not start: no such program", "## Jobs"]
+        at = [text.find(x) for x in steps]
+        self.assertNotIn(-1, at, text)
+        self.assertEqual(at, sorted(at), text)
+        self.assertRegex(text, "never sent `gradlew` to Heavy")
+
+    def test_sending_it_to_heavy_afterwards_counts(self):
+        with open(self.dir + "/xcodebuild", "w") as f:
+            f.write("#!/bin/sh\n")
+        os.chmod(self.dir + "/xcodebuild", 0o755)
+        self.hook("xcodebuild test", "s1")
+        self.assertIn("never sent", self.report())
+        self.cli("run", "--", "bash", "-c", "cd . && ./xcodebuild test")
+        self.assertNotIn("never sent", self.report())
+
+    def test_nothing_private_gets_out(self):
+        secret = "zebra"
+        folder = self.dir + "/zebra-project"
+        os.makedirs(folder)
+        tool = folder + "/zebratool"
+        with open(tool, "w") as f:
+            f.write("#!/bin/sh\nsleep 0.3\n")
+        os.chmod(tool, 0o755)
+        run = ["run", "--name", "zebra job", "--mem", "1G", "--", "env", "TOKEN=zebra", tool, "--password", "zebra"]
+        first = self.start(*run, session="zebra-session")
+        self.state(1, "running")
+        behind = self.start("run", "--name", "zebra two", "--", "bash", "-c", "TOKEN=zebra %s zebra" % tool, session="zebra-session")
+        self.cli(*run, session="zebra-session")  # refused as a duplicate
+        for p in (first, behind):
+            p.communicate(timeout=20)
+        self.hook("TOKEN=zebra xcodebuild -scheme zebra", "zebra-session")
+        self.hook("xcrun simctl boot zebra", "zebra-session")
+        self.cli("run", "--", "/zebra/zebra")
+        self.cli("off", "--user-said-so")
+        self.cli("run", "--", tool, "zebra", session="zebra-session")
+        text = self.report()
+        self.assertNotIn(secret, text.lower())
+        for name in (self.dir, os.path.expanduser("~"), os.path.basename(os.path.expanduser("~")), os.uname().nodename):
+            self.assertNotIn(name, text)
+        self.assertIn("Program 1", text)
+        self.assertIn("Session A ran Program 1 with Heavy off", text)
+        self.assertIn("zebra job", self.cli("log")[1])  # the user's own view, which stays on this computer
+
+    def test_files_times_and_limits(self):
+        self.cli("run", "--", "true")
+        code, out, _ = self.cli("report", "--around", time.strftime("%H:%M"), "--hours", "1")
+        path = out.strip()
+        self.assertEqual(code, 0)
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        with open(path) as f:
+            self.assertIn("finished: exit code 0", f.read())
+        self.assertEqual(self.cli("report", "--around", "25:99")[0], 2)
+        then = time.strftime("%H:%M", time.localtime(time.time() - 6 * 3600))
+        self.assertIn("Nothing recorded", self.report("--around", then, "--hours", "1"))
+        self.assertIn("finished: exit code 0", self.cli("log")[1])
+
+
+class Readings(Base):
+    def test_memory_in_use_by_apps_is_not_called_available(self):
+        del self.env["HEAVY_FAKE_AVAIL"]
+        s = self.status()
+        pages = subprocess.run(["vm_stat"], stdout=subprocess.PIPE, universal_newlines=True).stdout
+        size = int(re.search(r"page size of (\d+)", pages).group(1))
+        mb = lambda name: int(re.search(re.escape(name) + r":\s+(\d+)", pages).group(1)) * size / 2 ** 20
+        in_use = mb('"Anonymous pages') if '"Anonymous pages' in pages else mb("Anonymous pages")
+        most = s["total_mb"] - in_use - mb("Pages wired down") + s["total_mb"] / 8 + 1500  # it moves between readings
+        self.assertGreater(s["available_mb"], 0)
+        self.assertLess(s["available_mb"], most)
+
+    def test_work_handed_to_a_program_outside_the_job_is_counted(self):
+        for name, real in (("ollama", "/bin/sleep"), ("llama-server", "/usr/bin/awk")):
+            os.symlink(real, self.dir + "/" + name)
+        with open(self.dir + "/ask.sh", "w") as f:
+            f.write("cd '%s'; ./ollama 40\n" % self.dir)  # hidden in a script, as agents often do
+        self.start("run", "--", "bash", "ask.sh")
+        self.state(1, "running")
+        self.start("run", "--stays-open", "--", "sleep", "0.1")
+        server = subprocess.Popen([self.dir + "/llama-server", "BEGIN{for(i=0;i<3000000;i++)a[i]=i; system(\"sleep 20\")}"], start_new_session=True)
+        try:
+            self.until(lambda: self.job(1)["peak"] > 100, "the helper's memory being counted", 35)
+        finally:
+            os.killpg(server.pid, signal.SIGKILL)
+            server.wait()
+
+
+class StaysOpen(Base):
+    knobs = {"HEAVY_PARK": "1.5"}
+
+    def emulator(self):
+        path = self.dir + "/emulator"
+        with open(path, "w") as f:
+            f.write("#!/bin/bash\nsleep 60\n")
+        os.chmod(path, 0o755)
+        return path
+
+    def test_emulator_lets_builds_run_beside_it(self):
+        self.memory(12)
+        self.start("run", "--mem", "4G", "--", self.emulator(), "-avd", "x")
+        self.state(1, "serving")
+        self.assertEqual(self.cli("run", "--mem", "2G", "--", "true")[0], 0)
+        # It hasn't used its 4 GB yet, so a job that would need them is held back.
+        self.start("run", "--mem", "6G", "--", "true")
+        self.until(lambda: "promised" in (self.job(3) or {}).get("note", ""), "holding back the big job")
+        self.assertEqual(self.job(1)["state"], "serving")
+        self.assertEqual(self.cli("cancel", "1")[0], 0)
+        self.state(1, "cancelled")
+
+    def test_being_woken_when_it_starts(self):
+        self.memory(5)
+        w = self.start("run", "--mem", "4G", "--", self.emulator())
+        self.state(1, "queued")
+        self.assertIn("heavy wait --started 1", w.stderr.readline())
+        started = self.start("wait", "--started", "1")
+        time.sleep(1)
+        self.assertIsNone(started.poll())
+        self.memory(12)
+        self.assertIn("has started", started.communicate(timeout=20)[1])
+        self.assertEqual(started.returncode, 0)
+        self.assertEqual(self.job(1)["state"], "serving")
+
+    def test_your_own_open_one_is_named_when_memory_is_short(self):
+        self.env["HEAVY_LINGER_MB"] = "0.1"
+        self.start("run", "--mem", "1G", "--", self.emulator())
+        self.state(1, "serving")
+        self.until(lambda: self.job(1)["peak"] > 0.1, "its memory being measured")
+        self.memory(4)
+        self.start("run", "--mem", "3G", "--", "true")
+        self.until(lambda: "your own #1 (emulator)" in (self.job(2) or {}).get("note", ""), "naming it")
+
+    def test_undeclared_server_is_spotted(self):
+        self.start("run", "--", "sleep", "60")
+        self.state(1, "running")
+        code, _, err = self.cli("run", "--", *self.work("build", 0.1))
+        self.assertEqual(code, 7)
+        self.assertIn("heavy stays-open 1", err)
+        self.assertEqual(self.cli("stays-open", "1", session="s2")[0], 2)  # not theirs
+        self.assertEqual(self.cli("stays-open", "1")[0], 0)
+        self.assertEqual(self.cli("resume", "2")[0], 0)
+        self.assertEqual(self.job(1)["state"], "serving")
+
+    def test_busy_job_is_left_alone(self):
+        self.start("run", "--", "bash", "-c", "end=$((SECONDS+5)); while [ $SECONDS -lt $end ]; do :; done")
+        self.state(1, "running")
+        self.assertEqual(self.cli("run", "--", "true")[0], 0)
+
+    def test_older_queue_is_upgraded(self):
+        import sqlite3
+        self.assertEqual(self.cli("run", "--", "true")[0], 0)
+        db = sqlite3.connect(self.dir + "/h/queue.db")
+        db.execute("ALTER TABLE jobs DROP COLUMN service")
+        db.commit()
+        db.close()
+        ps = [self.start("status") for _ in range(6)]
+        for p in ps:
+            self.assertIn("true", p.communicate(timeout=20)[0])
+            self.assertEqual(p.returncode, 0)
+
+
+class Requests(Base):
+    def test_nested_job_uses_parents_slot(self):
+        code, out, _ = self.cli("run", "--", HEAVY, "run", "--", "echo", "inner")
+        self.assertEqual((code, out), (0, "inner\n"))
+        self.assertIsNone(self.job(2))
+
+    def test_duplicates(self):
+        self.start("run", "--", "sleep", "3")
+        self.state(1, "running")
+        self.assertEqual(self.cli("run", "--", "sleep", "3")[0], 3)
+        self.start("run", "--", "sleep", "3", session="other")
+        self.state(2, "queued")
+        self.assertEqual(self.cli("wait", "1")[0], 0)
+
+    def test_crash_loop_is_stopped_but_ordinary_failures_are_not(self):
+        for _ in range(3):
+            self.assertEqual(self.cli("run", "--", "false")[0], 1)
+        crash = ["run", "--", "bash", "-c", "kill -9 $$"]
+        self.assertEqual([self.cli(*crash)[0] for _ in range(3)], [137, 137, 4])
+
+    def test_cancel_running_and_ownership(self):
+        w = self.start("run", "--", "sleep", "300")
+        self.state(1, "running")
+        self.assertEqual(self.cli("cancel", "1", session="other")[0], 2)
+        self.assertEqual(self.cli("cancel", "1")[0], 0)
+        self.assertEqual(w.wait(timeout=20), 130)
+
+    def test_bad_requests(self):
+        self.assertEqual(self.cli("run", "--mem", "500G", "--", "true")[0], 2)
+        self.assertEqual(self.cli("run", "--mem", "lots", "--", "true")[0], 2)
+        self.assertEqual(self.cli("run")[0], 2)
+
+
+class Budget(Base):
+    knobs = {"HEAVY_PARK": "1", "HEAVY_SETTLE": "1"}
+
+    def test_job_that_asked_starts_by_itself_when_memory_frees(self):
+        self.memory(5)
+        code, _, err = self.cli("run", "--mem", "13G", "--", *self.work("big", 0.1))
+        self.assertEqual(code, 75)
+        self.assertIn("11.0 GB short", err)
+        w = self.start("resume", "1")
+        time.sleep(2)
+        self.assertIsNone(w.poll())  # on standby: neither exits nor asks a second time
+        self.memory(20)
+        self.assertEqual(w.wait(timeout=20), 0)
+        self.assertEqual(self.lines(), ["+big", "-big"])
+
+    def test_approve_reaches_a_job_on_standby(self):
+        self.memory(5)
+        self.assertEqual(self.cli("run", "--mem", "13G", "--", *self.work("big", 0.1))[0], 75)
+        w = self.start("resume", "1")
+        self.state(1, "queued")
+        self.assertEqual(self.cli("approve", "1")[0], 0)
+        self.assertEqual(w.wait(timeout=20), 0)
+
+    def test_approve_before_resume_is_kept(self):
+        self.memory(5)
+        self.assertEqual(self.cli("run", "--mem", "13G", "--", *self.work("big", 0.1))[0], 75)
+        self.assertEqual(self.cli("approve", "1")[0], 0)
+        self.assertEqual(self.cli("resume", "1")[0], 0)
+
+
+class Passing(Base):
+    knobs = {"HEAVY_PARK": "1", "HEAVY_SETTLE": "1"}
+
+    def test_bigger_job_asks_even_after_a_smaller_one_did(self):
+        self.memory(5)
+        self.assertEqual(self.cli("run", "--mem", "5G", "--", *self.work("a"))[0], 75)
+        self.assertEqual(self.cli("run", "--mem", "20G", "--", *self.work("b"), session="s2")[0], 75)
+        self.start("run", "--mem", "6G", "--", *self.work("c"), session="s3")
+        time.sleep(2.5)
+        self.assertEqual(self.job(3)["state"], "queued")  # covered by the 20 GB question
+        self.assertIn("waiting for memory", self.job(3)["note"])
+        self.assertEqual(self.cli("cancel", "2", session="s2")[0], 0)
+        self.state(3, "parked")  # nobody is asking on its behalf any more, so it asks
+
+    def test_blocked_job_lets_small_ones_pass_but_picks_first(self):
+        self.memory(8)
+        self.assertEqual(self.cli("run", "--mem", "13G", "--", *self.work("big", 0.1))[0], 75)
+        self.start("resume", "1")
+        self.state(1, "queued")
+        for i, t in enumerate("ab", 2):
+            self.start("run", "--mem", "1G", "--", *self.work(t, 1), session=t)
+            self.state(i, "running" if t == "a" else "queued")
+        self.memory(20)  # frees up while "a" runs: "big" goes before "b"
+        self.until(lambda: len(self.lines()) == 6, "all jobs")
+        self.assertEqual([x for x in self.lines() if x[0] == "+"], ["+a", "+big", "+b"])
+
+
+class Overdue(Base):
+    knobs = {"HEAVY_STAGGER": "0", "HEAVY_SETTLE": "1", "HEAVY_PARK": "60", "HEAVY_HOLD": "5"}
+
+    def setUp(self):
+        super().setUp()
+        self.env["HEAVY_TOGETHER"] = "3"
+        self.env["HEAVY_TOGETHER_CPU"] = "1000"
+
+    def test_a_stream_of_small_jobs_stops_for_a_big_one(self):
+        self.memory(14)
+        self.start("run", "--mem", "1G", "--independent", "--", *self.work("a", 8.5), session="a")
+        self.state(1, "running")
+        self.start("run", "--mem", "9G", "--independent", "--", *self.work("big", 0.1), session="big")
+        self.state(2, "queued")
+        self.start("run", "--mem", "1G", "--independent", "--", *self.work("b", 8.5), session="b")
+        self.state(3, "running")  # it slips ahead at first
+        time.sleep(5.5)
+        self.start("run", "--mem", "0.2G", "--independent", "--", *self.work("c", 0.1), session="c")
+        self.until(lambda: "#2 has waited long" in (self.job(4) or {}).get("note", ""), "c held back")
+        self.until(lambda: "+big" in self.lines(), "the big job")
+        self.assertNotIn("+c", self.lines()[:self.lines().index("+big")])
+
+    def test_one_that_cannot_fit_holds_nobody_up(self):
+        self.memory(13)
+        self.start("run", "--mem", "25G", "--independent", "--", *self.work("huge", 0.1), session="huge")
+        self.state(1, "queued")
+        time.sleep(5.5)
+        self.assertEqual(self.cli("run", "--mem", "1G", "--independent", "--", *self.work("c", 0.1), session="c")[0], 0)
+
+    def test_it_ends_after_a_while(self):
+        self.memory(13)
+        self.start("run", "--mem", "1G", "--independent", "--", *self.work("a", 25), session="a")
+        self.state(1, "running")
+        self.start("run", "--mem", "9G", "--independent", "--", *self.work("big", 0.1), session="big")
+        self.state(2, "queued")
+        time.sleep(5.5)
+        self.start("run", "--mem", "0.2G", "--independent", "--", *self.work("c", 0.1), session="c")
+        self.until(lambda: "#2 has waited long" in (self.job(3) or {}).get("note", ""), "c held back")
+        self.until(lambda: "+c" in self.lines(), "c getting its turn", 10)
+        self.assertNotIn("+big", self.lines())
+
+
+class Learning(Base):
+    def test_a_high_estimate_comes_down_after_two_runs(self):
+        for i, reserved in enumerate([4096, 4096, 2048], 1):
+            _, _, err = self.cli("run", "--mem", "4G", "--", "true")
+            self.assertEqual(self.job(i)["mem"], reserved)
+        self.assertIn("so reserving 2.0 GB, not 4.0 GB", err)
+
+    def test_a_stopped_waiter_is_resumed_not_repeated(self):
+        self.start("run", "--", "sleep", "3")
+        self.state(1, "running")
+        w = self.start("run", "--", *self.work("w", 0.1))
+        self.state(2, "queued")
+        w.kill()
+        w.wait()
+        code, _, err = self.cli("run", "--", *self.work("w", 0.1))
+        self.assertEqual(code, 3)
+        self.assertIn("heavy resume 2", err)
+        self.assertIn("heavy resume 2", self.job(2)["note"])
+        self.assertEqual(self.cli("resume", "2")[0], 0)
+        self.assertEqual(self.lines(), ["+w", "-w"])
+
+
+class NotIdle(Base):
+    knobs = {"HEAVY_PARK": "4", "HEAVY_SETTLE": "1"}
+
+    def test_small_jobs_run_while_a_big_one_cannot(self):
+        self.memory(8)
+        big = self.start("run", "--mem", "13G", "--", *self.work("big", 0.1))
+        self.state(1, "queued")
+        begun = time.monotonic()
+        small = [self.start("run", "--mem", "1G", "--", *self.work(t, 1), session=t) for t in "ab"]
+        for p in small:
+            p.communicate(timeout=20)
+        self.assertEqual(self.lines()[0][0] + self.lines()[1][0], "+-")  # still one at a time
+        self.assertLess(time.monotonic() - begun, 9)
+        big.communicate(timeout=20)
+        self.assertEqual(big.returncode, 75)  # and it still gets to ask the user
+
+    def test_the_big_one_goes_first_when_room_appears(self):
+        self.env["HEAVY_PARK"] = "60"
+        self.memory(8)
+        self.start("run", "--mem", "13G", "--", *self.work("big", 0.1))
+        self.state(1, "queued")
+        self.start("run", "--mem", "1G", "--", *self.work("a", 1.5), session="a")
+        self.state(2, "running")
+        self.start("run", "--mem", "1G", "--", *self.work("b", 0.1), session="b")
+        self.state(3, "queued")
+        self.memory(20)
+        self.until(lambda: len(self.lines()) == 6, "all jobs")
+        self.assertEqual([x for x in self.lines() if x[0] == "+"], ["+a", "+big", "+b"])
+
+
+class Pressure(Base):
+    knobs = {"HEAVY_PARK": "1"}
+
+    def test_memory_pressure_blocks(self):
+        self.memory(20, level=2)
+        self.assertEqual(self.cli("run", "--mem", "1G", "--", "true")[0], 75)
+
+
+class Exclusive(Base):
+    def test_reports_noise(self):
+        _, _, err = self.cli("run", "--exclusive", "--", "sleep", "0.5")
+        self.assertIn("background CPU averaged", err)
+
+    def test_pressure_marks_run_noisy(self):
+        p = self.start("run", "--exclusive", "--", "sleep", "2")
+        self.state(1, "running")
+        self.memory(20, level=2)
+        self.assertIn("NOISY", p.communicate(timeout=30)[1])
+
+
+class Snapshot(Base):
+    def setUp(self):
+        super().setUp()
+        os.mkdir(self.dir + "/sessions")
+        self.env["HEAVY_SESSIONS"] = self.dir + "/sessions"
+
+    def session(self, sid, name, script, started=None):
+        """A stand-in agent process, registered the way Claude Code does it."""
+        p = subprocess.Popen(["bash", "-c", script], cwd=self.dir, env=self.env, start_new_session=True)
+        self.addCleanup(lambda: (p.poll() is None and os.killpg(p.pid, signal.SIGKILL), p.wait()))
+        with open("%s/sessions/%d.json" % (self.dir, p.pid), "w") as f:
+            json.dump({"pid": p.pid, "sessionId": sid, "name": name, "cwd": "/x", "status": "busy",
+                       "startedAt": (started or time.time()) * 1000}, f)
+        return p
+
+    def snap(self, *args):
+        code, out, err = self.cli("snapshot", *args)
+        self.assertEqual(code, 0, err)
+        return json.loads(out)
+
+    def group(self, snap, sid):
+        return next((g for g in snap["groups"] if g["id"] == "session:" + sid), None)
+
+    def test_many_children_belong_to_one_session(self):
+        self.session("abc", "Many", "for i in 1 2 3 4 5; do sleep 30 & done; wait")
+        self.until(lambda: (self.group(self.snap(), "abc") or {}).get("count") == 6, "five children and the agent")
+        g = self.group(self.snap(), "abc")
+        self.assertEqual((g["name"], g["kind"], g["skipped_heavy"]), ("Many", "session", False))
+
+    def test_stale_record_with_reused_pid_is_ignored(self):
+        self.session("old", "Old", "sleep 30; :", started=time.time() - 9999)
+        self.assertIsNone(self.group(self.snap(), "old"))
+
+    def test_detached_process_is_remembered(self):
+        p = self.session("det", "Detacher", "sleep 30 & echo $! > pid; sleep 30; :")
+        self.until(lambda: (self.group(self.snap("--record"), "det") or {}).get("count", 0) >= 3, "children seen")
+        with open(self.dir + "/pid") as f:
+            child = int(f.read())
+        p.kill()
+        p.wait()
+        g = self.group(self.snap("--record"), "det")
+        self.assertEqual(g["name"], "Detacher")
+        self.assertIn(child, [x["pid"] for x in g["processes"]])
+
+    def test_jobs_and_history(self):
+        self.session("sub", "Submitter", "sleep 60; :")
+        self.start("run", "--name", "demo", "--", "sleep", "30", session="sub")
+        self.state(1, "running")
+        tagged = lambda s: [p["job"] for p in self.group(s, "sub")["processes"] if p["job"]]
+        self.until(lambda: tagged(self.snap()) == [1], "job shown under its session", 10)
+        s = self.snap("--record")
+        self.assertNotIn("argv", s["active"][0])
+        h = json.loads(self.cli("history", "--hours", "1")[1])
+        self.assertEqual(len(h["samples"]), 1)
+        self.assertGreater(h["samples"][0]["other_mb"], 0)
+        self.assertTrue(h["peaks"])
+
+
+FAKE_SIMCTL = r"""#!/usr/bin/python3
+import json, os, sys, time
+here, cmd = os.path.dirname(os.path.abspath(__file__)), sys.argv[1]
+models = [("A", "iPhone 17 Pro", "iOS-27-2"), ("B", "iPhone 17 Pro", "iOS-26-4"), ("C", "iPhone SE", "iOS-27-2"),
+          ("D", "Apple Vision Pro", "xrOS-27-2"), ("E", "My demo iPhone", "iOS-27-2"),
+          ("F", "Apple Watch SE 3", "watchOS-27-2")]
+flag = lambda u: os.path.join(here, "booted-" + u)
+udid = lambda l: "%s0000000-0000-0000-0000-000000000000" % l
+if cmd == "list":
+    out = {}
+    for l, name, rt in models:
+        kind = "iPhone-16" if l == "E" else name.replace(" ", "-")
+        out.setdefault("com.apple.CoreSimulator.SimRuntime." + rt, []).append(
+            {"udid": udid(l), "name": name, "isAvailable": True, "deviceTypeIdentifier": "x.SimDeviceType." + kind,
+             "state": "Booted" if os.path.exists(flag(udid(l))) else "Shutdown"})
+    kind = {"name": "iPhone 16e", "identifier": "x.iPhone-16e"}
+    print(json.dumps({"devices": out, "runtimes": [{"name": "iOS 26.4", "identifier": "x.iOS-26-4", "supportedDeviceTypes": [kind]},
+                                                   {"name": "iOS 27.2", "identifier": "x.iOS-27-2", "supportedDeviceTypes": [kind]}]}))
+elif cmd == "boot":
+    with open(here + "/simlog", "a") as f: f.write("boot %s\n" % sys.argv[2][0])
+    time.sleep(0.3)
+    open(flag(sys.argv[2]), "w").close()
+elif cmd == "shutdown":
+    with open(here + "/simlog", "a") as f: f.write("shutdown %s\n" % sys.argv[2][0])
+    if os.path.exists(flag(sys.argv[2])): os.remove(flag(sys.argv[2]))
+"""
+
+
+def udid(letter):
+    return letter + "0000000-0000-0000-0000-000000000000"
+
+
+class SimBase(Snapshot):
+    """Simulator sharing, with a pretend simctl."""
+    def setUp(self):
+        super().setUp()
+        path = self.dir + "/simctl"
+        with open(path, "w") as f:
+            f.write(FAKE_SIMCTL)
+        os.chmod(path, 0o755)
+        self.env["HEAVY_SIMCTL"] = path
+        for s in ("one", "two", "three"):
+            setattr(self, s, self.session(s, s.title(), "sleep 90; :"))
+
+    def get(self, session, *args):
+        code, out, err = self.cli("sim", "get", *args, session=session)
+        return (out.strip()[:1] if code == 0 else code), err
+
+    def done(self, session, letter, *args):
+        code, _, err = self.cli("sim", "done", udid(letter), *args, session=session)
+        self.assertEqual(code, 0, err)
+
+    def sims(self):
+        return {s["udid"][0]: s["state"] for s in json.loads(self.cli("sim", "list", "--json")[1])}
+
+    def simlog(self):
+        if not os.path.exists(self.dir + "/simlog"):
+            return []
+        with open(self.dir + "/simlog") as f:
+            return f.read().split("\n")[:-1]
+
+
+# Inheriting the helpers must not run the Snapshot tests again.
+for _name in [n for n in dir(Snapshot) if n.startswith("test_")]:
+    setattr(SimBase, _name, None)
+
+
+class SimSharing(SimBase):
+    def test_any_model_reuses_a_free_one(self):
+        self.assertEqual(self.get("one")[0], "C")
+        self.done("one", "C")
+        self.assertEqual(self.get("two")[0], "C")
+        self.assertEqual(self.simlog(), ["boot C"])
+
+    def test_with_room_a_second_session_gets_its_own(self):
+        first, second = self.get("one")[0], self.get("two")[0]
+        self.assertNotEqual(first, second)
+        self.assertEqual(self.get("one")[0], first)  # asking again gives the same one
+
+    def test_simultaneous_requests_never_share(self):
+        ps = [self.start("sim", "get", session=s) for s in ("one", "two", "three")]
+        got = [p.communicate(timeout=60)[0].strip() for p in ps]
+        self.assertEqual(len(set(filter(None, got))), len([g for g in got if g]))
+        self.assertEqual(sorted(g[0] for g in got if g), ["A", "B", "C"])
+
+    def test_model_and_version_are_respected(self):
+        self.assertEqual(self.get("one", "--device", "iPhone 17 Pro", "--os", "26.4")[0], "B")
+        self.assertEqual(self.get("two", "--device", "vision pro")[0], "D")
+        code, err = self.get("three", "--os", "18")
+        self.assertEqual(code, 2)
+        self.assertIn("ask the user before downloading", err)
+        self.assertEqual(self.get("three", "--device", "My demo iPhone")[0], "E")  # only by its exact name
+
+    def test_missing_model_that_could_be_made(self):
+        code, err = self.get("one", "--device", "iphone 16e")
+        self.assertEqual(code, 2)
+        self.assertIn('simctl create "iPhone 16e" x.iPhone-16e x.iOS-27-2', err)
+        self.assertNotIn("download it", err)
+        self.assertIn("before downloading", self.get("one", "--device", "iPhone 16e", "--os", "18")[1])
+
+    def test_with_room_nobody_borrows(self):
+        self.get("one")
+        self.done("one", "C", "--back", "20m")
+        self.assertNotEqual(self.get("two")[0], "C")
+        self.assertNotIn("Another session", self.get("one")[1])
+
+
+class SimTight(SimBase):
+    knobs = {"HEAVY_PARK": "1.5"}
+
+    def test_full_house_gives_facts_then_waiter_is_served(self):
+        self.assertEqual(self.get("one")[0], "C")
+        self.memory(5)
+        code, err = self.get("two")
+        self.assertEqual(code, 6)
+        self.assertIn('in use by "One"', err)
+        self.assertIn("5.0 GB is available", err)
+        w = self.start("sim", "get", "--wait", session="two")
+        time.sleep(1)
+        self.assertIsNone(w.poll())
+        self.done("one", "C")
+        self.assertEqual(w.communicate(timeout=30)[0].strip(), udid("C"))
+
+    def test_different_model_replaces_a_finished_one(self):
+        self.get("one")
+        self.done("one", "C")
+        self.memory(5)
+        w = self.start("sim", "get", "--device", "vision", "--wait", session="two")
+        self.until(lambda: self.simlog()[-1] == "shutdown C", "the finished one closing")
+        self.memory(20)
+        self.assertEqual(w.communicate(timeout=30)[0].strip(), udid("D"))
+
+    def test_a_watch_needs_less_room(self):
+        self.memory(5)
+        self.assertEqual(self.get("one")[0], 6)
+        self.assertEqual(self.get("one", "--device", "watch")[0], "F")
+
+    def test_your_own_open_one_is_pointed_out(self):
+        self.get("one")
+        self.done("one", "C", "--back", "20m")
+        self.memory(5)
+        code, err = self.get("one", "--device", "vision")
+        self.assertEqual(code, 6)
+        self.assertIn("heavy sim done " + udid("C"), err)
+
+    def test_first_waiter_goes_first(self):
+        self.get("one")
+        self.memory(5)
+        a = self.start("sim", "get", "--wait", session="two")
+        self.until(lambda: "waiting" in a.stderr.readline(), "first waiter in line")
+        self.assertEqual(self.get("three")[0], 6)
+        b = self.start("sim", "get", "--wait", session="three")
+        time.sleep(0.6)
+        self.done("one", "C")
+        self.assertEqual(a.communicate(timeout=30)[0].strip(), udid("C"))
+        self.assertIsNone(b.poll())
+        self.done("two", "C")
+        self.assertEqual(b.communicate(timeout=30)[0].strip(), udid("C"))
+
+    def test_reserved_while_tight_asks_the_user(self):
+        self.get("one")
+        self.done("one", "C", "--back", "20m", "--reserve")
+        self.memory(5)
+        code, err = self.get("two", "--wait")
+        self.assertEqual(code, 75)
+        self.assertIn("NEEDS A DECISION FROM THE USER", err)
+        self.assertEqual(self.cli("sim", "done", udid("C"), session="two")[0], 2)  # not theirs
+        self.done("two", "C", "--user-said-so")
+        self.assertEqual(self.get("two")[0], "C")
+
+
+class SimMakesWay(SimBase):
+    knobs = {"HEAVY_SETTLE": "1", "HEAVY_PARK": "60", "HEAVY_MADE_WAY": "12"}
+
+    def waiting_job(self, gb):
+        self.memory(gb)
+        self.start("run", "--mem", "4G", "--", *self.work("build", 0.1), session="one")
+        self.state(1, "queued")
+        for _ in range(8):
+            self.sims()  # the app or the helper looks at them regularly
+            time.sleep(0.5)
+
+    def test_a_warm_one_closes_for_a_waiting_job(self):
+        self.get("one")
+        self.done("one", "C", "--back", "20m")
+        self.assertEqual(self.sims(), {"C": "away"})
+        self.waiting_job(6)  # 1 GB short
+        self.assertEqual(self.simlog(), ["boot C", "shutdown C"])
+        self.assertIn("a waiting job needs the memory", self.cli("sim", "log")[1])
+        code, err = self.get("two")  # there would be room, but the job hasn't started
+        self.assertEqual(code, 6)
+        self.assertIn("that job goes first", err)
+        self.memory(20)
+        self.until(lambda: len(self.lines()) == 2, "the job")
+        self.assertEqual(self.get("two")[0], "C")
+
+    def test_an_overdue_job_goes_before_a_new_simulator(self):
+        self.env["HEAVY_HOLD"] = "4"
+        self.memory(9)
+        self.start("run", "--mem", "3G", "--", "sleep", "12", session="three")
+        self.state(1, "running")
+        self.start("run", "--mem", "6G", "--", *self.work("big", 0.1), session="one")
+        self.state(2, "queued")
+        time.sleep(4.5)
+        code, err = self.get("two")
+        self.assertEqual(code, 6)
+        self.assertIn("#2 has waited long", err)
+
+    def test_a_job_about_to_start_goes_before_a_new_simulator(self):
+        self.memory(9)
+        self.start("run", "--mem", "1G", "--", "sleep", "2", session="three")
+        self.state(1, "running")
+        self.start("run", "--mem", "7G", "--", *self.work("big", 0.1), session="one")
+        self.state(2, "queued")
+        self.until(lambda: self.job(1)["state"] == "done", "the first job")
+        code, err = self.get("two")  # 9 GB would do for a simulator, but the job is only 1 GB short
+        self.assertEqual(code, 6)
+        self.assertIn("#2 is about to start", err)
+        time.sleep(12)
+        self.assertEqual(self.get("two")[0], "C")  # it can't hold one up for long
+
+    def test_it_stays_if_that_would_not_help_or_it_is_reserved(self):
+        self.get("one")
+        self.done("one", "C", "--back", "20m")
+        self.waiting_job(2)  # 5 GB short
+        self.assertEqual(self.simlog(), ["boot C"])
+        self.assertEqual(self.get("one")[0], "C")
+        self.done("one", "C", "--back", "20m", "--reserve")
+        self.memory(6)
+        for _ in range(6):
+            self.sims()
+            time.sleep(0.5)
+        self.assertEqual(self.simlog(), ["boot C"])
+
+
+class SimDeadlock(SimBase):
+    knobs = {"HEAVY_PARK": "30", "HEAVY_SETTLE": "1"}
+
+    def test_job_and_simulator(self):
+        """One holds the simulator and wants the slot; Two holds the slot and wants the simulator."""
+        self.get("one")
+        self.memory(9)
+        two = self.start("run", "--mem", "1G", "--", HEAVY, "sim", "get", "--device", "iPhone SE", "--wait", session="two")
+        self.state(1, "running")
+        one = self.start("run", "--mem", "1G", "--", *self.work("build", 0.1), session="one")
+        self.assertIn("DEADLOCK", two.communicate(timeout=20)[1])
+        self.assertEqual(two.returncode, 7)
+        one.communicate(timeout=20)
+        self.assertEqual((one.returncode, self.lines()), (0, ["+build", "-build"]))
+
+    def test_two_simulators(self):
+        """Each holds the one the other wants. Only the newest request gives up."""
+        self.get("one")
+        self.assertEqual(self.get("two", "--device", "vision")[0], "D")
+        self.memory(5)
+        a = self.start("sim", "get", "--device", "vision", "--wait", session="one")
+        self.until(lambda: "waiting" in a.stderr.readline(), "first in line")
+        b = self.start("sim", "get", "--device", "iPhone SE", "--wait", session="two")
+        self.assertIn("DEADLOCK", b.communicate(timeout=20)[1])
+        self.assertIsNone(a.poll())
+        self.done("two", "D")
+        self.assertEqual(a.communicate(timeout=20)[0].strip(), udid("D"))
+
+    def test_ordinary_waiting_is_not_a_deadlock(self):
+        self.get("one")
+        self.memory(5)
+        w = self.start("sim", "get", "--wait", session="two")
+        time.sleep(3)
+        self.assertIsNone(w.poll())
+        self.done("one", "C")
+        self.assertEqual(w.communicate(timeout=20)[0].strip(), udid("C"))
+
+
+class SimInJob(SimBase):
+    knobs = {"HEAVY_PARK": "1.5"}
+
+    def test_job_does_not_hold_the_slot_for_ever(self):
+        self.get("one")
+        self.memory(9)
+        code, _, err = self.cli("run", "--mem", "1G", "--", HEAVY, "sim", "get", "--device", "iPhone SE", "--wait", session="two")
+        self.assertEqual(code, 6)
+        self.assertIn("keeps everyone else waiting", err)
+
+
+class SimNotes(SimBase):
+    knobs = {"HEAVY_SIM_SPEED": "0.005"}  # unused ones close after 3 s, not 10 min
+
+    def test_lent_out_then_goes_back(self):
+        self.get("one")
+        self.done("one", "C", "--back", "20m")
+        self.memory(5)
+        got, err = self.get("two")
+        self.assertEqual(got, "C")
+        self.assertIn('belongs to "One"', err)
+        self.done("two", "C", "--back", "20m")  # a borrower can't hold on to it
+        self.assertEqual(self.sims(), {"C": "away"})
+        got, err = self.get("one")
+        self.assertEqual(got, "C")
+        self.assertIn("Another session used it", err)
+
+    def test_expired_note_and_idle_close(self):
+        self.get("one")
+        self.done("one", "C", "--back", "0.1m")
+        self.assertEqual(self.sims(), {"C": "away"})
+        self.until(lambda: self.sims() == {}, "closing after the note ran out")
+        self.assertEqual(self.simlog(), ["boot C", "shutdown C"])
+        self.assertIn("didn't come back in time", self.cli("sim", "log")[1])
+
+    def test_closes_by_itself_with_nothing_else_running(self):
+        self.get("one")
+        self.done("one", "C")
+        self.until(lambda: self.simlog() == ["boot C", "shutdown C"], "the helper closing it", 15)
+
+    def test_session_that_ends_frees_its_simulator(self):
+        self.get("one")
+        os.killpg(self.one.pid, signal.SIGKILL)
+        self.one.wait()
+        self.assertEqual(self.get("two")[0], "C")
+        self.assertEqual(self.simlog(), ["boot C"])
+
+    def test_the_users_own_simulator_is_left_alone(self):
+        open(self.dir + "/booted-" + udid("A"), "w").close()
+        self.assertEqual(self.get("one", "--device", "iPhone 17 Pro", "--os", "27.2")[0], 6)
+        self.get("one")
+        self.assertEqual(self.cli("sim", "keep", udid("C"))[0], 0)
+        time.sleep(3.5)
+        self.assertEqual(self.sims(), {"A": "user", "C": "user"})
+        self.assertNotIn("shutdown", " ".join(self.simlog()))
+
+
+class SimHook(SimBase):
+    def ask(self, session, tool, **given):
+        p = subprocess.run(HOOK, input=json.dumps({"tool_name": tool, "session_id": session, "tool_input": given}).encode(),
+                           env=self.env, stdout=subprocess.PIPE)
+        return json.loads(p.stdout)["hookSpecificOutput"]["permissionDecisionReason"] if p.stdout else None
+
+    def test_commands(self):
+        self.assertEqual(self.get("one")[0], "C")
+        bash = lambda s, c: self.ask(s, "Bash", command=c)
+        for c in ["xcrun simctl boot " + udid("A"), "open -a Simulator", "xcrun simctl shutdown all",
+                  "xcrun simctl erase all", "cd x; xcrun simctl shutdown " + udid("C"), "heavy sim get --wait"]:
+            self.assertIsNotNone(bash("one", c), c)
+        for c in ["xcrun simctl list", "xcrun simctl install %s a.app" % udid("C"), "xcrun simctl io booted screenshot x",
+                  "heavy sim get", "open -a Simulator --args -CurrentDeviceUDID " + udid("C"), "open README.md"]:
+            self.assertIsNone(bash("one", c), c)
+        for c in ["xcrun simctl install %s a.app" % udid("C"), "xcrun simctl io booted screenshot x"]:
+            self.assertIsNotNone(bash("two", c), c)
+        self.assertIsNone(bash("two", "heavy sim done " + udid("C")))  # heavy itself says whose it is
+
+    def test_simulator_tool(self):
+        tool = "mcp__Claude_Code_iOS_Simulator__control"
+        self.assertIn("heavy sim get", self.ask("one", tool, action="attach"))
+        self.assertEqual(self.get("one")[0], "C")
+        self.assertIsNone(self.ask("one", tool, action="attach", device=udid("C")))
+        self.assertIsNone(self.ask("one", tool, action="tap", x=1, y=1))
+        self.assertIn("another session", self.ask("two", tool, action="screenshot", device=udid("C")))
+
+
+class Hook(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="heavytest")
+        self.addCleanup(shutil.rmtree, self.dir)
+
+    def check(self, command, background):
+        """The reason the real hook program gives for blocking, or None."""
+        out = self.run_hook(json.dumps({"tool_name": "Bash", "tool_input": {
+            "command": command, "run_in_background": background}}), self.dir).stdout
+        return json.loads(out)["hookSpecificOutput"]["permissionDecisionReason"] if out else None
+
+    def test_blocked(self):
+        for c in ["xcodebuild -scheme A build", "cd x && ./gradlew assembleDebug", "FOO=1 xcodebuild test",
+                  "echo hi\nxcodebuild test", "bash -c 'cd a; xcodebuild test'", "nohup emulator -avd Pixel &",
+                  "/Applications/Unity/Hub/Editor/6/Unity.app/Contents/MacOS/Unity -batchmode",
+                  ".venv/bin/python -u /tmp/batch3d.py x.json", "docker compose build", "ollama run llama3",
+                  "time -p nice -n 5 xcodebuild test", "for i in 1 2; do xcodebuild test; done",
+                  "(xcodebuild test 2>&1 | tail -5)", "docker build -t x .", "python3 train_model.py"]:
+            self.assertIsNotNone(self.check(c, True), c)
+
+    def test_allowed(self):
+        for c in ["ls -la", "git commit -m 'run xcodebuild test; ollama run x'", "grep -r xcodebuild .",
+                  "xcodebuild -version", "xcodebuild -list", "python3 app.py", "docker ps", "ollama list",
+                  "cat > n.txt <<'EOF'\nxcodebuild test\nEOF\necho ok", "./gradlew --stop", "heavy status",
+                  "echo 'a\nxcodebuild test\n'", "cat trellis.py", "docker compose up -d", "pgrep qemu"]:
+            self.assertIsNone(self.check(c, False), c)
+
+    def test_more_tools_and_the_users_own_list(self):
+        godot = "/Applications/Godot.app/Contents/MacOS/Godot --headless "
+        for c in [godot + "--export-release iOS a.ipa", "ffmpeg -i a.mov -c:v libx265 b.mp4", "pytest -n auto", "python3 -m pytest -nauto t",
+                  "cargo build --release", "swift build -c release", "UnrealBuildTool Game Mac"]:
+            self.assertIsNotNone(self.check(c, True), c)
+        for c in [godot + "-s t.gd", "ffmpeg -i a.mov -frames:v 1 b.png", "ffmpeg -i a.mov -c copy b.mp4", "pytest tests/a.py", "cargo build",
+                  "npm run build", "swift build", "cargo run --release"]:
+            self.assertIsNone(self.check(c, False), c)
+        with open(self.dir + "/commands.txt", "w") as f:
+            f.write("# mine\nheavy npm run build\nlight cargo build --release\nheavy python* run_all*.py\nnonsense\nlight xcodebuild\n")
+        for c in ["npm run build", "python3.12 tools/x.py; python3 run_all_tests.py"]:
+            self.assertIsNotNone(self.check(c, True), c)
+        for c in ["cargo build --release", "npm run dev", "xcodebuild test"]:
+            self.assertIsNone(self.check(c, False), c)
+
+    def test_comments_and_heredocs(self):
+        for c in ["# don't stop\nxcodebuild test", "xcodebuild test # it's fine", "grep '<<EOF' f\nxcodebuild test"]:
+            self.assertIsNotNone(self.check(c, True), c)
+        self.assertIsNone(self.check("cat <<A <<B\n1\nA\nxcodebuild test\nB\nls", False))
+
+    def test_heavy_run_must_be_in_background(self):
+        c = "cd a && heavy run --mem 8G -- xcodebuild test"
+        self.assertIsNone(self.check(c, True))
+        self.assertIn("run_in_background", self.check(c, False))
+
+    def run_hook(self, text, home):
+        return subprocess.run(HOOK, input=text.encode(),
+                              env=dict(os.environ, HEAVY_HOME=home), stdout=subprocess.PIPE)
+
+    def test_real_protocol_switch_and_garbage(self):
+        d = self.dir
+        call = json.dumps({"tool_name": "Bash", "tool_input": {"command": "xcodebuild test"}})
+        out = json.loads(self.run_hook(call, d).stdout)["hookSpecificOutput"]
+        self.assertEqual(out["permissionDecision"], "deny")
+        for bad in ["not json", "{}", json.dumps({"tool_name": "Bash", "tool_input": {"command": "echo 'open"}})]:
+            r = self.run_hook(bad, d)
+            self.assertEqual((r.returncode, r.stdout), (0, b""))
+        open(os.path.join(d, "off"), "w").close()
+        self.assertEqual(self.run_hook(call, d).stdout, b"")
+
+
+if __name__ == "__main__":
+    unittest.main()

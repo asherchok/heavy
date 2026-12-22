@@ -1,0 +1,120 @@
+import Foundation
+
+struct Snapshot: Decodable, Equatable, Sendable {
+    var availableMb, totalMb, swapMb: Double
+    var pressure: Int
+    var enabled: Bool
+    var version: String?
+    var groups: [ProcessGroup]
+    var active: [Job]
+    var recent: [Job]
+    var simulators: [Simulator]?
+}
+
+struct Simulator: Decodable, Equatable, Identifiable, Sendable {
+    var udid, name, os, state, text: String
+    var mb: Double
+    var openedByHeavy: Bool
+    var id: String { udid }
+}
+
+struct ProcessGroup: Decodable, Equatable, Identifiable, Sendable {
+    enum Kind: String, Decodable, Sendable { case session, aiApp = "ai_app", other }
+    var id: String
+    var kind: Kind
+    var name: String
+    var session: Session?
+    var mb, jobMb, looseMb: Double
+    var skippedHeavy: Bool
+    var count: Int
+    var processes: [ProcessRow]
+}
+
+struct Session: Decodable, Equatable, Sendable {
+    var id, name, agent, cwd, status: String
+}
+
+struct ProcessRow: Decodable, Equatable, Identifiable, Sendable {
+    var pid: Int
+    var name: String
+    var mb: Double
+    var job: Int?
+    var id: Int { pid }
+}
+
+struct Job: Decodable, Equatable, Identifiable, Sendable {
+    var id: Int
+    var name, cwd, session, state, note: String
+    var memMb, peakMb, submitted: Double
+    var started, ended: Double?
+    var code: Int?
+    var asked, approved, exclusive: Bool
+
+    var isWaiting: Bool { state == "queued" || state == "parked" }
+    var folder: String { (cwd as NSString).lastPathComponent }
+}
+
+struct History: Decodable, Equatable, Sendable {
+    var bucketSeconds: Double
+    var samples: [Sample]
+    var peaks: [Peak]
+}
+
+struct Sample: Decodable, Equatable, Sendable {
+    var time, availableMb, swapMb, jobsMb, aiMb, otherMb: Double
+    var pressure: Int
+    var date: Date { Date(timeIntervalSince1970: time) }
+}
+
+struct Peak: Decodable, Equatable, Identifiable, Sendable {
+    var name: String
+    var kind: ProcessGroup.Kind
+    var mb, time: Double
+    var id: String { kind.rawValue + name }
+}
+
+enum HeavyError: LocalizedError {
+    case notInstalled, failed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .notInstalled: "The heavy command isn't installed. Run install.sh in the heavy folder."
+        case .failed(let why): why
+        }
+    }
+}
+
+/// All rules live in the `heavy` command; the app only reads what it reports.
+enum HeavyCommand {
+    static func read<T: Decodable & Sendable>(_ type: T.Type, _ arguments: [String]) async throws -> T {
+        let data = try await run(arguments)
+        return try await Task.detached(priority: .utility) {
+            let decoder = JSONDecoder()
+            decoder.keyDecodingStrategy = .convertFromSnakeCase
+            return try decoder.decode(type, from: data)
+        }.value
+    }
+
+    @discardableResult
+    static func run(_ arguments: [String]) async throws -> Data {
+        try await Task.detached(priority: .utility) {
+            let program = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".local/bin/heavy")
+            guard FileManager.default.isExecutableFile(atPath: program.path) else { throw HeavyError.notInstalled }
+            let process = Process(), output = Pipe(), errors = Pipe()
+            process.executableURL = program
+            process.arguments = arguments
+            process.standardInput = FileHandle.nullDevice
+            process.standardOutput = output
+            process.standardError = errors
+            try process.run()
+            let data = try output.fileHandleForReading.readToEnd() ?? Data()
+            let problem = try errors.fileHandleForReading.readToEnd() ?? Data()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else {
+                throw HeavyError.failed(String(decoding: problem, as: UTF8.self)
+                    .replacingOccurrences(of: "[Heavy] ", with: "").trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+            return data
+        }.value
+    }
+}
