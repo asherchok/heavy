@@ -45,8 +45,9 @@ This downloads the latest release, checks that it arrived intact, and then:
 It changes only its own parts of those files and keeps copies of the originals in `~/.heavy/backups`.
 Restart open sessions afterwards. `heavy uninstall` takes it all out again.
 
-The Mac app shows memory, running and waiting jobs, and simulators. It needs macOS 14 or later. It isn't signed
-with an Apple developer account, so if you download it with a browser instead, macOS will warn about it.
+The Mac app shows memory, running and waiting jobs, and simulators. It needs macOS 14 or later.
+You can also download it from the [releases page](https://github.com/asherchok/heavy/releases); it is notarized by
+Apple.
 
 ### Build it yourself
 
@@ -115,7 +116,8 @@ cargo build --release
 
 All systems share one version number. Change it in `Cargo.toml`, run `cargo build` so `Cargo.lock` follows,
 merge, then push a tag with the same number, such as `v1.2.0`. GitHub tests everything, builds each system and
-publishes the release. If anything fails, nothing is published.
+drafts the release. Then run `./publish.sh v1.2.0` on the Mac that has the Apple certificate: it signs the Mac
+download, has Apple notarize it, and publishes. If anything fails, nothing is published.
 
 ## Licence
 

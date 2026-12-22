@@ -1,4 +1,5 @@
-# Pushing a tag such as v1.2.0 tests everything, builds every platform and publishes the release.
+# Pushing a tag such as v1.2.0 tests everything, builds every platform and drafts the release.
+# ./publish.sh then signs the Mac download and publishes it, from the Mac that has the certificate.
 # Pull requests that touch this do the building only, to show that it works.
 name: Release
 on:
@@ -84,7 +85,8 @@ jobs:
           grep -q 'resource manager' ~/.claude/CLAUDE.md
           echo tampered >> files/heavy-macos.zip; for f in files/*.tar.gz; do echo tampered >> "$f"; done
           if HEAVY_FROM="file://$PWD/files" sh get.sh; then echo "::error::It installed a changed file"; exit 1; fi
-  publish:
+  draft:
+    name: Draft the release
     needs: [test, linux, mac, installer]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-24.04
@@ -93,7 +95,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with: { path: files, merge-multiple: true }
-      - name: Publish
+      - name: Draft
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -107,5 +109,5 @@ jobs:
           ```
           N
           gh api "repos/$GH_REPO/contents/get.sh?ref=$GITHUB_REF_NAME" -H 'Accept: application/vnd.github.raw' > get.sh
-          gh release create "$GITHUB_REF_NAME" heavy-* get.sh SHA256SUMS --verify-tag --title "Heavy ${GITHUB_REF_NAME#v}" \
+          gh release create "$GITHUB_REF_NAME" heavy-* get.sh SHA256SUMS --draft --verify-tag --title "Heavy ${GITHUB_REF_NAME#v}" \
             --notes-file ../notes.md --generate-notes
