@@ -98,3 +98,7 @@ cargo build --release
 - `src/`: the `heavy` command, in Rust. Everything specific to macOS is in `src/sys/macos.rs`.
 - `src/rules.md`: what sessions are told.
 - `app-macos/`: the Mac app, in SwiftUI.
+
+## Licence
+
+[MIT](LICENSE)

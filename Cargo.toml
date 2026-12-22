@@ -2,6 +2,7 @@
 name = "heavy"
 version = "0.9.7"
 edition = "2021"
+license = "MIT"
 description = "A resource manager that decides when memory-hungry AI agent jobs may run"
 
 [dependencies]
