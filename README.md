@@ -2,14 +2,13 @@
 
 # Heavy
 
-Heavy is a resource manager for computers that run many AI coding sessions at once. It decides when
-memory-hungry jobs may run, so several Claude Code sessions can build apps, games and containers
-side by side without the computer running out of memory.
+Heavy stops AI coding sessions from running your computer out of memory.
 
-Sessions send big jobs to Heavy. It starts one when there is clearly room, runs a few together when
-they fit, and keeps the rest in line.
+When several Claude Code sessions each start a big build, emulator or local model, every job is fine alone, but
+together they fill the memory. With Heavy, sessions ask first. A big job starts when there is clearly room, a few run
+together when they fit, and the rest wait their turn.
 
-**Status:** early. On the Mac it has been stress tested on one 36 GB Apple silicon computer. On Linux it
+**Status:** early. It works on Mac and Linux. It has had the most use on one 36 GB Apple silicon Mac; on Linux it
 passes the same tests but is new. Windows isn't supported yet.
 
 ## What it does
@@ -24,47 +23,47 @@ passes the same tests but is new. Windows isn't supported yet.
 - **Explains itself.** `heavy log` shows what it decided and why.
 - **Asks you** when a job can't fit, instead of guessing.
 
-There is no background service. Heavy keeps its records in `~/.heavy` and doesn't send them
-anywhere. The Mac app asks GitHub once a day whether there is a newer version; you can turn that off in its
-settings.
+Heavy keeps its records in `~/.heavy` and doesn't send them anywhere. The Mac app asks GitHub once a day whether there
+is a newer version, which you can turn off in its settings.
 
 ## Install
 
-You need a Mac or Linux, and [Claude Code](https://claude.com/claude-code). The same command updates it later.
+> The first release isn't out yet. Until then, [build it yourself](#build-it-yourself).
+
+Heavy is made for [Claude Code](https://claude.com/claude-code).
+
+**Mac:** download [Heavy.dmg](https://github.com/asherchok/heavy/releases/latest/download/Heavy.dmg), drag Heavy to
+Applications, open it and click **Set up Heavy**. The app needs macOS 14 or later.
+
+**Linux, or a Mac from the terminal.** Run the same command again to update:
 
 ```bash
 curl -fsSL https://github.com/asherchok/heavy/releases/latest/download/get.sh | sh
 ```
 
-This downloads the latest release, checks that it arrived intact, and then:
+Restart open Claude Code sessions afterwards, so they know about Heavy.
 
-- puts the `heavy` command in `~/.local/bin`, and on a Mac, Heavy.app in Applications
-- adds a section to `~/.claude/CLAUDE.md` that tells sessions how to use it
-- adds a hook to `~/.claude/settings.json` that sends known heavy commands through Heavy
+### What it changes
 
-It changes only its own parts of those files and keeps copies of the originals in `~/.heavy/backups`.
-Restart open sessions afterwards. `heavy uninstall` takes it all out again.
+- Puts the `heavy` command in `~/.local/bin`.
+- Adds a section to `~/.claude/CLAUDE.md` that tells sessions how to use Heavy.
+- Adds a hook to `~/.claude/settings.json` that catches big commands and points them to Heavy.
 
-The Mac app shows memory, running and waiting jobs, and simulators. It needs macOS 14 or later.
-You can also get just the app: download [Heavy.dmg](https://github.com/asherchok/heavy/releases/latest/download/Heavy.dmg),
-drag it to Applications, and it offers to set up the rest. Apple has notarized it.
+It leaves the rest of those files alone and keeps copies of the originals in `~/.heavy/backups`. `heavy uninstall`
+undoes all three.
 
 ### Build it yourself
 
-You need [Rust](https://rustup.rs).
+You need [Rust](https://rustup.rs). This builds the command and sets it up:
 
 ```bash
 ./install.sh
 ```
 
-The Mac app also needs Xcode.
+The Mac app also needs Xcode:
 
 ```bash
-./app-macos/build_app.sh
-```
-
-```bash
-open app-macos/build/Heavy.app
+./app-macos/build_app.sh && open app-macos/build/Heavy.app
 ```
 
 ## Use
@@ -93,36 +92,20 @@ heavy run --mem 8G -- xcodebuild -scheme MyApp build
 - Stopping a job may not stop work it handed to Docker, Ollama or UTM.
 - It can't tell you how long a wait will be.
 
-## Tests
+## Contributing
 
-The tests use small pretend jobs, a throwaway folder and simulated memory readings.
-
-```bash
-cargo build --release
-```
+Pull requests are welcome. GitHub tests each one on Mac and Linux. To run the tests yourself:
 
 ```bash
-./run_tests.sh
+cargo build --release && ./run_tests.sh
 ```
 
-## Layout
+They use small pretend jobs, a throwaway folder and simulated memory readings.
 
 - `src/`: the `heavy` command, in Rust. What differs between systems is in `src/sys/`.
 - `src/rules.md`: what sessions are told.
 - `app-macos/`: the Mac app, in SwiftUI.
-- `.github/workflows/`: tests on every change, and releases.
-
-## Releasing
-
-All systems share one version number. Change it in `Cargo.toml`, run `cargo build` so `Cargo.lock` follows,
-merge, then push a tag with the same number, such as `v1.2.0`. GitHub tests everything, builds each system and
-then waits for the owner to approve. After that it signs the Mac downloads, has Apple notarize them and publishes
-the release. If anything fails, nothing is published. Running the Release workflow by hand does all of that except
-publishing.
-
-The signing secrets are in the `release` environment in the repository's settings: `DEVELOPER_ID_P12` (the Developer ID
-Application certificate as a .p12, in base64), `DEVELOPER_ID_PASSWORD`, `ASC_KEY_P8` (an App Store Connect team key),
-`ASC_KEY_ID` and `ASC_ISSUER_ID`.
+- [RELEASING.md](RELEASING.md): how a new version is published.
 
 ## Licence
 
