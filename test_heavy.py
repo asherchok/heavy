@@ -340,13 +340,14 @@ class BusyProcessor(Together):
     knobs = {"HEAVY_STAGGER": "0.5", "HEAVY_PARK": "60"}
 
     def test_busy_processor_takes_turns(self):
-        # Uses no memory, and stops by itself after 15 seconds whatever happens.
-        burn = "for i in {1..%d}; do (while [ $SECONDS -lt 15 ]; do :; done) & done; wait" % os.cpu_count()
+        # Uses no memory, and stops by itself after 30 seconds whatever happens.
+        burn = "for i in {1..%d}; do (while [ $SECONDS -lt 30 ]; do :; done) & done; wait" % os.cpu_count()
         self.start("run", "--mem", "1G", "--", "bash", "-c", burn, session="hot")
         self.state(1, "running")
-        time.sleep(1)
         self.begin("b", "1G")
         self.state(2, "running")  # two may share it
+        load = lambda: sum(map(float, subprocess.run(["ps", "-A", "-o", "%cpu="], stdout=subprocess.PIPE, universal_newlines=True).stdout.split()))
+        self.until(lambda: load() > 75 * os.cpu_count(), "the load to show", 20)
         self.begin("c", "1G")
         self.stays_waiting(3, "processor is busy")
 

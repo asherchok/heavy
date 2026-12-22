@@ -59,7 +59,7 @@ jobs:
           out/heavy --version
           ./app-macos/build_app.sh --arch arm64 --arch x86_64
           mv app-macos/build/Heavy.app out/
-          lipo -archs out/heavy out/Heavy.app/Contents/MacOS/Heavy
+          for f in out/heavy out/Heavy.app/Contents/MacOS/Heavy; do lipo "$f" -verify_arch arm64 x86_64; done
           codesign --verify --deep --strict out/Heavy.app
           ditto -ck out heavy-macos.zip
       - uses: actions/upload-artifact@v7
