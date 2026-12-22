@@ -18,7 +18,8 @@ const KEEP_DAYS: f64 = 7.0;
 const LOOSE_MB: f64 = 1024.0;
 const AI_APPS: &[&str] = &["Claude", "ChatGPT", "Codex", "Ollama", "ComfyUI", "LM Studio", "Cursor", "Superset"];
 const AI_COMMANDS: &[(&str, &str)] = &[("claude", "Claude Code"), ("codex", "Codex"), ("opencode", "OpenCode"),
-                                       ("gemini", "Gemini CLI"), ("aider", "Aider")];
+                                       ("gemini", "Gemini CLI"), ("aider", "Aider"), ("copilot", "Copilot CLI"),
+                                       ("cursor-agent", "Cursor")];
 
 #[derive(Clone, Serialize)]
 struct Session {
@@ -64,17 +65,32 @@ pub fn session_names(cfg: &Config, procs: &Procs) -> HashMap<String, String> {
     claude_sessions(cfg, procs).into_iter().map(|s| (s.id, s.name)).collect()
 }
 
-/// The agent process behind this command, so Heavy notices when it ends. (0, "") if there is none.
-pub fn agent_of(cfg: &Config, procs: &Procs, session: &str) -> (i32, String) {
-    let mut pid = claude_sessions(cfg, procs).into_iter().find(|s| s.id == session).map(|s| s.pid);
-    let mut at = sys::parent_pid();
+/// The agents above this process, nearest first.
+fn agents_above(procs: &Procs) -> Vec<i32> {
+    let (mut found, mut at) = (vec![], sys::parent_pid());
     for _ in 0..64 {
-        let Some(p) = procs.get(&at).filter(|_| pid.is_none() && at > 1) else { break };
+        let Some(p) = procs.get(&at).filter(|_| at > 1) else { break };
         if agent_command(&p.command).is_some() {
-            pid = Some(at);
+            found.push(at);
         }
         at = p.ppid;
     }
+    found
+}
+
+fn nearest_agent(procs: &Procs) -> Option<i32> {
+    agents_above(procs).first().copied()
+}
+
+/// The process that stands for the agent's whole session, as the app shows it.
+pub fn outer_agent(procs: &Procs) -> Option<i32> {
+    agents_above(procs).last().copied()
+}
+
+/// The agent process behind this command, so Heavy notices when it ends. (0, "") if there is none.
+pub fn agent_of(cfg: &Config, procs: &Procs, session: &str) -> (i32, String) {
+    let pid = claude_sessions(cfg, procs).into_iter().find(|s| s.id == session).map(|s| s.pid)
+        .or_else(|| nearest_agent(procs));
     pid.and_then(|p| Some((p, procs.get(&p)?.start.clone()))).unwrap_or((0, String::new()))
 }
 

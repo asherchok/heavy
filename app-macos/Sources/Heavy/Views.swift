@@ -86,9 +86,9 @@ struct SetUpView: View {
             }
         } description: {
             Text("""
-                This installs the heavy command in ~/.local/bin. If you use Claude Code, it also adds a section to \
-                ~/.claude/CLAUDE.md and a hook to its settings, so your sessions ask Heavy before starting big jobs. \
-                To undo it, run “heavy uninstall” in a terminal.
+                This installs the heavy command in ~/.local/bin. For each coding agent you use, such as Claude Code or \
+                Codex, it also adds a section to the agent's instructions and a check on its commands, so it asks Heavy \
+                before starting big jobs. To undo it, run “heavy uninstall” in a terminal.
                 """)
         } actions: {
             Button("Set up Heavy") { Task { await monitor.setUpCommand() } }

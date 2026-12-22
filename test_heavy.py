@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import signal
 import subprocess
 import sys
@@ -492,7 +493,7 @@ class Install(Base):
         os.rmdir(self.claude)
         code, _, err = self.cli("install")
         self.assertEqual(code, 0)
-        self.assertIn("isn't set up here", err)
+        self.assertIn("no coding agent is set up here", err)
         self.assertTrue(self.installed())
         self.assertFalse(os.path.exists(self.claude))
 
@@ -1310,6 +1311,165 @@ class SimHook(SimBase):
         self.assertIsNone(self.ask("one", tool, action="attach", device=udid("C")))
         self.assertIsNone(self.ask("one", tool, action="tap", x=1, y=1))
         self.assertIn("another session", self.ask("two", tool, action="screenshot", device=udid("C")))
+
+
+class Agents(Base):
+    """Setting up every agent, in a pretend home folder."""
+    FOLDERS = {".claude": "CLAUDE.md", ".codex": "AGENTS.md", ".copilot": "copilot-instructions.md",
+               ".cursor": None, ".gemini": "GEMINI.md", ".config/opencode": "AGENTS.md"}
+    CHECKS = {".claude": "settings.json", ".codex": "hooks.json", ".copilot": "hooks/heavy.json",
+              ".cursor": "hooks.json", ".gemini": "settings.json", ".config/opencode": "plugins/heavy.js"}
+
+    def setUp(self):
+        super().setUp()
+        self.home = self.dir + "/home"
+        self.env["HOME"] = self.home
+        for name in ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "COPILOT_HOME", "OPENCODE_CONFIG_DIR"]:
+            self.env.pop(name, None)
+        for folder in self.FOLDERS:
+            os.makedirs(self.home + "/" + folder)
+        self.opencode("opencode v2.2.5")
+
+    def opencode(self, version):
+        os.makedirs(self.dir + "/bin", exist_ok=True)
+        with open(self.dir + "/bin/opencode", "w") as f:
+            f.write("#!/bin/sh\necho %s\n" % version)
+        os.chmod(self.dir + "/bin/opencode", 0o755)
+        self.env["PATH"] = self.dir + "/bin:/usr/bin:/bin"
+
+    def put(self, name, text):
+        with open(self.home + "/" + name, "w") as f:
+            f.write(text)
+
+    def files(self):
+        """Every agent file and what it holds."""
+        out = {}
+        for folder in self.FOLDERS:
+            for at, _, names in os.walk(self.home + "/" + folder):
+                for n in names:
+                    path = os.path.join(at, n)
+                    with open(path) as f:
+                        out[os.path.relpath(path, self.home)] = f.read()
+        return out
+
+    def test_every_agent_is_set_up_and_put_back(self):
+        mine = {".codex/AGENTS.md": "# Mine\n\nBe brief.\n", ".gemini/GEMINI.md": "Be kind.\n",
+                ".gemini/settings.json": '{\n  "theme": "x",\n  "hooks": {\n    "BeforeTool": [\n      {\n        "matcher": "a",\n        "hooks": []\n      }\n    ]\n  }\n}\n',
+                ".cursor/hooks.json": '{\n  "version": 1,\n  "hooks": {\n    "preToolUse": [\n      {\n        "command": "./mine.sh"\n      }\n    ]\n  }\n}\n'}
+        for name, text in mine.items():
+            self.put(name, text)
+        code, _, err = self.cli("install")
+        self.assertEqual(code, 0, err)
+        for name in ["Claude Code", "Codex", "Copilot CLI", "Cursor", "Gemini CLI", "OpenCode", "/hooks"]:
+            self.assertIn(name, err)
+        now = self.files()
+        for folder, name in self.FOLDERS.items():
+            if name:
+                self.assertIn("Heavy is the resource manager", now[folder + "/" + name], folder)
+            self.assertIn("heavy", now[folder + "/" + self.CHECKS[folder]], folder)
+        self.assertTrue(now[".codex/AGENTS.md"].startswith(mine[".codex/AGENTS.md"]))
+        self.assertEqual(len(json.loads(now[".cursor/hooks.json"])["hooks"]["preToolUse"]), 2)
+        self.assertEqual(json.loads(now[".gemini/settings.json"])["hooks"]["BeforeTool"][1]["hooks"][0]["timeout"], 10000)
+        self.cli("install")
+        self.assertEqual(self.files(), now)  # again changes nothing
+        self.assertEqual(self.cli("uninstall", "--user-said-so")[0], 0)
+        left = self.files()
+        self.assertEqual({k: v.strip() for k, v in left.items()}, {**{k: v.strip() for k, v in mine.items()}, ".claude/settings.json": "{}"})
+
+    def test_each_agent_gets_words_that_fit_it(self):
+        self.cli("install")
+        now = self.files()
+        self.assertIn("run_in_background: true", now[".claude/CLAUDE.md"])
+        self.assertIn("with `background: true`", now[".config/opencode/AGENTS.md"])
+        for name in [".codex/AGENTS.md", ".gemini/GEMINI.md", ".copilot/copilot-instructions.md"]:
+            self.assertIn("nohup heavy run", now[name])
+            self.assertIn("sandbox", now[name])
+            self.assertNotIn("wakes you when it", now[name])
+        general = self.cli("rules")[1]
+        self.assertIn("nohup heavy run", general)
+        for text in [v for k, v in now.items() if k.endswith(".md") and ".claude" not in k] + [general]:
+            for word in ["run_in_background", "desktop app", "{GB}"]:
+                self.assertNotIn(word, text)
+            self.assertIn("`--mem` is your honest guess", text)
+        self.assertLess(len(now[".codex/AGENTS.md"]), 16000)  # it reads 32 KB in all
+
+    def test_only_agents_that_are_here(self):
+        for folder in [".claude", ".cursor", ".gemini", ".config/opencode", ".copilot"]:
+            shutil.rmtree(self.home + "/" + folder)
+        self.assertIn("installed for Codex.", self.cli("install")[2])
+        self.assertEqual(sorted(os.listdir(self.home)), [".codex", ".config", ".local"])
+        shutil.rmtree(self.home + "/.codex")
+        self.assertIn("no coding agent", self.cli("install")[2])
+
+    def test_a_file_it_cannot_read_leaves_only_that_agent_alone(self):
+        self.put(".gemini/settings.json", "{ // mine\n}\n")
+        code, _, err = self.cli("install")
+        self.assertEqual(code, 0)
+        self.assertIn("Gemini CLI isn't set up", err)
+        now = self.files()
+        self.assertEqual({k: v for k, v in now.items() if "gemini" in k}, {".gemini/settings.json": "{ // mine\n}\n"})
+        self.assertIn(".codex/hooks.json", now)
+        self.assertEqual(self.cli("uninstall", "--user-said-so")[0], 0)
+
+    def test_codex_reads_the_override_first(self):
+        self.put(".codex/AGENTS.override.md", "Mine.\n")
+        self.cli("install")
+        now = self.files()
+        self.assertIn("Heavy", now[".codex/AGENTS.override.md"])
+        self.assertNotIn(".codex/AGENTS.md", now)
+
+    def test_an_old_opencode_is_left_alone(self):
+        self.opencode("1.18.29")
+        self.assertIn("OpenCode isn't set up: Heavy needs OpenCode 2", self.cli("install")[2])
+        self.assertFalse([k for k in self.files() if "opencode" in k])
+
+    def ask(self, agent, payload):
+        p = subprocess.run([HEAVY, "hook", "--agent", agent], input=json.dumps(payload), env=self.env, cwd=self.dir,
+                           stdout=subprocess.PIPE, universal_newlines=True, timeout=30)
+        self.assertEqual(p.returncode, 0)
+        return json.loads(p.stdout) if p.stdout else None
+
+    def payloads(self, command):
+        return {
+            "codex": {"session_id": "a", "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": command}},
+            "copilot": {"sessionId": "a", "toolName": "bash", "toolArgs": {"command": command}},
+            "cursor": {"conversation_id": "a", "tool_name": "Shell", "tool_input": {"command": command, "working_directory": "/"}},
+            "gemini": {"session_id": "a", "hook_event_name": "BeforeTool", "tool_name": "run_shell_command", "tool_input": {"command": command}},
+            "open-code": {"session_id": "a", "tool_name": "shell", "tool_input": {"command": command}}}
+
+    def test_each_agents_hook_messages(self):
+        why = {"codex": lambda r: (r["hookSpecificOutput"]["permissionDecision"], r["hookSpecificOutput"]["permissionDecisionReason"]),
+               "copilot": lambda r: (r["permissionDecision"], r["permissionDecisionReason"]),
+               "cursor": lambda r: (r["permission"], r["agent_message"]),
+               "gemini": lambda r: (r["decision"], r["reason"]), "open-code": lambda r: (r["decision"], r["reason"])}
+        for agent, payload in self.payloads("cd a && xcodebuild test").items():
+            decision, reason = why[agent](self.ask(agent, payload))
+            self.assertEqual(decision, "deny", agent)
+            self.assertIn("heavy run --mem", reason)
+            self.assertNotIn("run_in_background", reason)
+        for agent, payload in self.payloads("ls -la").items():
+            self.assertIsNone(self.ask(agent, payload), agent)
+        # Only an agent with a background setting is sent back to use it.
+        for agent, payload in self.payloads("heavy run --mem 1G -- make").items():
+            self.assertEqual(self.ask(agent, payload) is not None, agent == "open-code", agent)
+        inside = self.payloads("")["open-code"]
+        inside["tool_input"] = {"command": "heavy run -- make", "background": True}
+        self.assertIsNone(self.ask("open-code", inside))
+        text = {"toolName": "bash", "toolArgs": json.dumps({"command": "xcodebuild test"})}
+        self.assertIsNotNone(self.ask("copilot", text))
+        words = {"tool_name": "Bash", "tool_input": {"command": ["bash", "-lc", "xcodebuild test"]}}
+        self.assertIsNotNone(self.ask("codex", words))
+
+    def test_a_session_keeps_its_name_between_commands(self):
+        env = {k: v for k, v in self.env.items() if "SESSION" not in k}
+        run = lambda: subprocess.run(["/bin/sh", "-c", "'%s' run --again --mem 1G -- true; exit $?" % HEAVY], env=env, cwd=self.dir, timeout=30,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+        self.assertEqual([run(), run()], [0, 0])
+        db = sqlite3.connect(self.dir + "/h/queue.db")
+        names = [r[0] for r in db.execute("SELECT session FROM jobs")]
+        db.close()
+        self.assertEqual(len(names), 2)
+        self.assertEqual(len(set(names)), 1, names)
 
 
 class Hook(unittest.TestCase):
