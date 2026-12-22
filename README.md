@@ -46,8 +46,8 @@ It changes only its own parts of those files and keeps copies of the originals i
 Restart open sessions afterwards. `heavy uninstall` takes it all out again.
 
 The Mac app shows memory, running and waiting jobs, and simulators. It needs macOS 14 or later.
-You can also download it from the [releases page](https://github.com/asherchok/heavy/releases); it is notarized by
-Apple.
+You can also get just the app: download [Heavy.dmg](https://github.com/asherchok/heavy/releases/latest/download/Heavy.dmg),
+drag it to Applications, and it offers to set up the rest. Apple has notarized it.
 
 ### Build it yourself
 
@@ -116,8 +116,13 @@ cargo build --release
 
 All systems share one version number. Change it in `Cargo.toml`, run `cargo build` so `Cargo.lock` follows,
 merge, then push a tag with the same number, such as `v1.2.0`. GitHub tests everything, builds each system and
-drafts the release. Then run `./publish.sh v1.2.0` on the Mac that has the Apple certificate: it signs the Mac
-download, has Apple notarize it, and publishes. If anything fails, nothing is published.
+then waits for the owner to approve. After that it signs the Mac downloads, has Apple notarize them and publishes
+the release. If anything fails, nothing is published. Running the Release workflow by hand does all of that except
+publishing.
+
+The signing secrets are in the `release` environment in the repository's settings: `DEVELOPER_ID_P12` (the Developer ID
+Application certificate as a .p12, in base64), `DEVELOPER_ID_PASSWORD`, `ASC_KEY_P8` (an App Store Connect team key),
+`ASC_KEY_ID` and `ASC_ISSUER_ID`.
 
 ## Licence
 

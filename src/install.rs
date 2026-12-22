@@ -167,7 +167,9 @@ pub fn install(cfg: &Config) -> Res<i32> {
         let folder = p.program.parent().ok_or("no folder for the command")?;
         std::fs::create_dir_all(folder)?;
         let temp = folder.join(".heavy.new");
-        std::fs::copy(&me, &temp)?;
+        // Only the contents: copied whole, a download's quarantine mark would come along.
+        std::fs::write(&temp, std::fs::read(&me)?)?;
+        std::fs::set_permissions(&temp, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
         std::fs::rename(&temp, &p.program)?; // running jobs keep the old copy
     }
     if !claude {

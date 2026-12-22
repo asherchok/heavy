@@ -1,21 +1,23 @@
-# Pushing a tag such as v1.2.0 tests everything, builds every platform and drafts the release.
-# ./publish.sh then signs the Mac download and publishes it, from the Mac that has the certificate.
-# Pull requests that touch this do the building only, to show that it works.
+# Pushing a tag such as v1.2.0 tests everything and builds every platform. Once the owner approves, it signs and
+# notarizes the Mac downloads and publishes the release.
+# Run by hand, it does all of that except publishing. Pull requests that touch this only build.
 name: Release
 on:
   push:
     tags: ['v*']
   pull_request:
-    paths: [.github/workflows/release.yml, get.sh, app-macos/build_app.sh]
+    paths: [.github/workflows/release.yml, get.sh, app-macos/build_app.sh, package-mac.sh]
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
   version:
     runs-on: ubuntu-24.04
-    if: github.ref_type == 'tag'
+    if: github.event_name != 'pull_request'
     steps:
       - uses: actions/checkout@v7
       - name: The tag must match the version in Cargo.toml
+        if: github.ref_type == 'tag'
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "::error::Tag $GITHUB_REF_NAME, but Cargo.toml says $version"; exit 1; }
@@ -61,10 +63,17 @@ jobs:
           ./app-macos/build_app.sh --arch arm64 --arch x86_64
           mv app-macos/build/Heavy.app out/
           for f in out/heavy out/Heavy.app/Contents/MacOS/Heavy; do lipo "$f" -verify_arch arm64 x86_64; done
-          codesign --verify --deep --strict out/Heavy.app
-          ditto -ck out heavy-macos.zip
+          ./package-mac.sh out packed
+          lipo out/heavy -verify_arch arm64 x86_64
+      - name: The disk image must hold a working app and command
+        run: |
+          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/disk" packed/Heavy.dmg
+          [ -L "$RUNNER_TEMP/disk/Applications" ]
+          codesign --verify --deep --strict "$RUNNER_TEMP/disk/Heavy.app"
+          "$RUNNER_TEMP/disk/Heavy.app/Contents/Helpers/heavy" --version
+          hdiutil detach "$RUNNER_TEMP/disk"
       - uses: actions/upload-artifact@v7
-        with: { name: mac, path: heavy-macos.zip, if-no-files-found: error }
+        with: { name: mac, path: packed/, if-no-files-found: error }
   installer:
     name: Try the installer (${{ matrix.os }})
     needs: [linux, mac]
@@ -85,29 +94,66 @@ jobs:
           grep -q 'resource manager' ~/.claude/CLAUDE.md
           echo tampered >> files/heavy-macos.zip; for f in files/*.tar.gz; do echo tampered >> "$f"; done
           if HEAVY_FROM="file://$PWD/files" sh get.sh; then echo "::error::It installed a changed file"; exit 1; fi
-  draft:
-    name: Draft the release
+  release:
+    name: Sign and publish
     needs: [test, linux, mac, installer]
-    if: github.ref_type == 'tag'
-    runs-on: ubuntu-24.04
+    if: github.event_name != 'pull_request'
+    runs-on: macos-26
+    timeout-minutes: 60
+    environment: release # waits for the owner's approval; only then can it read the secrets
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
       - uses: actions/download-artifact@v8
         with: { path: files, merge-multiple: true }
-      - name: Draft
+      - name: Sign the Mac downloads and have Apple notarize them
+        env:
+          DEVELOPER_ID_P12: ${{ secrets.DEVELOPER_ID_P12 }}
+          DEVELOPER_ID_PASSWORD: ${{ secrets.DEVELOPER_ID_PASSWORD }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          for name in DEVELOPER_ID_P12 DEVELOPER_ID_PASSWORD ASC_KEY_P8 ASC_KEY_ID ASC_ISSUER_ID; do
+            [ -n "${!name}" ] || { echo "::error::The secret $name is missing."; exit 1; }
+          done
+          umask 077
+          keychain=$RUNNER_TEMP/release.keychain-db
+          password=$(openssl rand -hex 24)
+          printf '%s\n' "$ASC_KEY_P8" > "$RUNNER_TEMP/asc.p8"
+          printf '%s' "$DEVELOPER_ID_P12" | base64 -D > "$RUNNER_TEMP/id.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 7200 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/id.p12" -k "$keychain" -P "$DEVELOPER_ID_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" ~/Library/Keychains/login.keychain-db
+          umask 022
+          ditto -xk files/heavy-macos.zip build
+          SIGN='Developer ID Application' ASC_KEY_PATH=$RUNNER_TEMP/asc.p8 ./package-mac.sh build files
+      - name: Remove the certificate and key
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/asc.p8" "$RUNNER_TEMP/id.p12"
+          security delete-keychain "$RUNNER_TEMP/release.keychain-db" || true
+      - name: Publish
+        if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          cd files && sha256sum heavy-* > SHA256SUMS
+          cp get.sh files/ && cd files
+          shasum -a 256 heavy-* Heavy.dmg > SHA256SUMS
           cat > ../notes.md <<'N'
-          Install or update, on a Mac or Linux:
+          **Mac:** open `Heavy.dmg` and drag Heavy to Applications.
+
+          **Mac or Linux, in a terminal** (installs or updates):
 
           ```bash
           curl -fsSL https://github.com/asherchok/heavy/releases/latest/download/get.sh | sh
           ```
           N
-          gh api "repos/$GH_REPO/contents/get.sh?ref=$GITHUB_REF_NAME" -H 'Accept: application/vnd.github.raw' > get.sh
-          gh release create "$GITHUB_REF_NAME" heavy-* get.sh SHA256SUMS --draft --verify-tag --title "Heavy ${GITHUB_REF_NAME#v}" \
+          gh release create "$GITHUB_REF_NAME" heavy-* Heavy.dmg get.sh SHA256SUMS --verify-tag --title "Heavy ${GITHUB_REF_NAME#v}" \
             --notes-file ../notes.md --generate-notes

@@ -19,12 +19,7 @@ final class Updates {
 
         /// A release may skip the Mac, when only another system needed it.
         func isUpdate(for current: String) -> Bool {
-            assets.contains { $0.name == "heavy-macos.zip" } && Self.numbers(current).lexicographicallyPrecedes(Self.numbers(version))
-        }
-
-        private static func numbers(_ version: String) -> [Int] {
-            let parts = version.split(separator: ".").map { Int($0) ?? 0 }
-            return parts + Array(repeating: 0, count: max(0, 3 - parts.count))
+            assets.contains { $0.name == "heavy-macos.zip" } && AppVersion.isOlder(current, than: version)
         }
     }
 

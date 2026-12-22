@@ -27,6 +27,13 @@ cat > $new/Contents/Info.plist <<P
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 P
+# The app offers to install this copy when the command is missing or older.
+command=${HEAVY_COMMAND:-../target/release/heavy}
+if [ -x "$command" ] && [ "$("$command" --version)" = "heavy $version" ]; then
+  mkdir $new/Contents/Helpers
+  cp "$command" $new/Contents/Helpers/heavy
+  codesign --force --sign - $new/Contents/Helpers/heavy
+fi
 codesign --force --sign - $new
 # Swap the finished app in; a copy that is already open keeps running until it is quit.
 rm -rf build/Heavy.app

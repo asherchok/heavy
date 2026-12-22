@@ -43,7 +43,9 @@ struct MainView: View {
             .safeAreaInset(edge: .bottom) { SidebarFooter(monitor: monitor, updates: updates) }
         } detail: {
             Group {
-                if let problem = monitor.problem {
+                if monitor.isMissing, HeavyCommand.bundled != nil {
+                    SetUpView(monitor: monitor)
+                } else if let problem = monitor.problem {
                     ContentUnavailableView("Can't read Heavy", systemImage: "exclamationmark.triangle",
                                            description: Text(verbatim: problem))
                 } else if !monitor.loaded {
@@ -69,6 +71,33 @@ struct MainView: View {
     }
 }
 
+/// The first time someone opens the app from the disk image, the command it reads isn't there yet.
+struct SetUpView: View {
+    let monitor: Monitor
+
+    var body: some View {
+        ContentUnavailableView {
+            VStack(spacing: 12) {
+                if let cat = Artwork.chunky {
+                    Image(nsImage: cat).resizable().interpolation(.high).scaledToFit().frame(width: 160)
+                        .accessibilityHidden(true)
+                }
+                Text("Set up Heavy").font(.title2.bold())
+            }
+        } description: {
+            Text("""
+                This installs the heavy command in ~/.local/bin. If you use Claude Code, it also adds a section to \
+                ~/.claude/CLAUDE.md and a hook to its settings, so your sessions ask Heavy before starting big jobs. \
+                To undo it, run “heavy uninstall” in a terminal.
+                """)
+        } actions: {
+            Button("Set up Heavy") { Task { await monitor.setUpCommand() } }
+                .buttonStyle(.borderedProminent)
+                .disabled(monitor.settingUp)
+        }
+    }
+}
+
 private struct SidebarFooter: View {
     let monitor: Monitor
     let updates: Updates
@@ -88,8 +117,14 @@ private struct SidebarFooter: View {
             }
             ReportButton().buttonStyle(.link).font(.caption)
             if let commandVersion = monitor.commandVersion, commandVersion != AppVersion.number {
-                Label("The heavy command is \(commandVersion). Install Heavy again so they match.", systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption2)
+                if HeavyCommand.bundled != nil, AppVersion.isOlder(commandVersion, than: AppVersion.number) {
+                    Button("Update the heavy command") { Task { await monitor.setUpCommand() } }
+                        .controlSize(.small)
+                        .disabled(monitor.settingUp)
+                } else {
+                    Label("The heavy command is \(commandVersion). Install Heavy again so they match.", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption2)
+                }
             }
         }
         .textSelection(.enabled)
