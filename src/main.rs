@@ -2,6 +2,7 @@
 //!
 //! One heavy job runs at a time, and only when the memory it needs is available. State lives in
 //! ~/.heavy/queue.db. There is no background service: each waiting `heavy run` checks the queue itself.
+mod agents;
 mod config;
 mod hook;
 mod install;
@@ -13,6 +14,7 @@ mod snapshot;
 mod store;
 mod sys;
 
+pub use agents::session_id;
 use clap::{Parser, Subcommand};
 use config::{Config, DEFAULT_MB, MARGIN_MB};
 use jobs::{drive, stop_family, EX_CANCELLED, EX_DEADLOCK, EX_DECISION};
@@ -44,6 +46,24 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum AgentsCmd {
+    /// Use Heavy in these agents (user's call only)
+    On {
+        #[arg(required = true)]
+        agents: Vec<agents::Agent>,
+        #[arg(long)]
+        user_said_so: bool,
+    },
+    /// Take Heavy out of these agents; their big jobs no longer wait (user's call only)
+    Off {
+        #[arg(required = true)]
+        agents: Vec<agents::Agent>,
+        #[arg(long)]
+        user_said_so: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum Cmd {
     /// Queue a job, wait for its turn, run it
     Run {
@@ -61,6 +81,9 @@ enum Cmd {
         independent: bool,
         #[arg(long)]
         name: Option<String>,
+        /// Return at once and keep the job going, even if the tool that ran this ends its background commands
+        #[arg(long)]
+        background: bool,
         /// Queue even if the same job is active
         #[arg(long)]
         again: bool,
@@ -91,6 +114,9 @@ enum Cmd {
         /// Ignore the memory check
         #[arg(long)]
         approved_by_user: bool,
+        /// Return at once and keep waiting, even if the tool that ran this ends its background commands
+        #[arg(long)]
+        background: bool,
     },
     /// Let a waiting job ignore the memory check (user's call only)
     Approve { id: i64 },
@@ -153,9 +179,22 @@ enum Cmd {
         #[arg(long)]
         user_said_so: bool,
     },
-    /// Set Heavy up for Claude Code, or bring an earlier setup up to date
-    Install,
-    /// Remove Heavy from Claude Code and delete the command (user's call only)
+    /// Set Heavy up for the coding agents on this computer, or bring an earlier setup up to date
+    Install {
+        /// Only for these, such as claude,codex (user's call only). Without it, a first install covers every agent found
+        #[arg(long, value_delimiter = ',')]
+        agents: Option<Vec<agents::Agent>>,
+        #[arg(long)]
+        user_said_so: bool,
+    },
+    /// Show which coding agents use Heavy, and turn it on or off for each
+    Agents {
+        #[arg(long)]
+        json: bool,
+        #[command(subcommand)]
+        cmd: Option<AgentsCmd>,
+    },
+    /// Remove Heavy from every coding agent and delete the command (user's call only)
     Uninstall {
         /// Also delete its history, saved reports and your command list
         #[arg(long)]
@@ -176,9 +215,14 @@ enum Cmd {
         #[arg(long, default_value_t = 24.0)]
         hours: f64,
     },
-    /// Check a command for Claude Code (reads the hook's JSON on stdin)
+    /// Print the rules agents get, for one that `heavy install` doesn't set up
+    Rules,
+    /// Check a command for an agent (reads the hook's JSON on stdin)
     #[command(hide = true)]
-    Hook,
+    Hook {
+        #[arg(long, value_enum, default_value = "claude")]
+        agent: agents::Agent,
+    },
 }
 
 fn parse_mem(text: &str) -> Result<f64, String> {
@@ -193,13 +237,6 @@ fn parse_mem(text: &str) -> Result<f64, String> {
         Ok(v) if v > 0.0 && v.is_finite() => Ok(v * unit),
         _ => Err("use a size such as 14G or 800M".into()),
     }
-}
-
-pub fn session_id() -> String {
-    ["CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "HEAVY_SESSION"]
-        .iter()
-        .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
-        .unwrap_or_else(|| format!("pid-{}", sys::parent_pid()))
 }
 
 /// This process, as recorded in the queue: pid and start time.
@@ -372,13 +409,64 @@ fn resume(cfg: &Config, id: i64, approved: bool) -> Res<i32> {
     if ok { drive(cfg, &mut s, id) } else { Ok(EX_USAGE) }
 }
 
+/// Run this same command apart from the tool that started it, and return once its job is in line. Codex ends
+/// everything a command leaves running, even with nohup, so the copy gets a session of its own.
+fn in_background(cfg: &Config, id: Option<i64>) -> Res<i32> {
+    let logs = cfg.home.join("logs");
+    sys::private_dir(&cfg.home)?;
+    sys::private_dir(&logs)?;
+    for old in std::fs::read_dir(&logs)?.flatten() {
+        let age = old.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+        if age.is_some_and(|a| a.as_secs() > 7 * 86400) {
+            let _ = std::fs::remove_file(old.path());
+        }
+    }
+    let since = now();
+    let path = logs.join(format!("{}-{}.log", since as i64, std::process::id()));
+    let file = std::fs::File::create(&path)?;
+    let mut args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let Some(at) = args.iter().position(|a| a == "--background") {
+        args.remove(at);
+    }
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.args(args).stdin(std::process::Stdio::null()).stdout(file.try_clone()?).stderr(file);
+    sys::isolate(&mut cmd);
+    let mut child = cmd.spawn()?;
+    let owner = child.id() as i32;
+    let off = cfg.is_off();
+    let mut s = Store::open(cfg)?;
+    loop {
+        // Look before asking whether it ended: a quick job can be over already.
+        let ended = child.try_wait()?;
+        let job = s.locked(|t| t.jobs("WHERE owner=? AND (id=? OR submitted>=?) ORDER BY id DESC LIMIT 1", params![owner, id, since]))?;
+        if let Some(j) = job.first() {
+            say(&format!("#{0} carries on by itself, even after this command ends. Its output goes to {1}. Now run `heavy wait {0}`: \
+                          it ends when the job does, with the job's exit code. If that gets cut off, run it again.", j.id, path.display()));
+            return Ok(0);
+        }
+        if let Some(status) = ended {
+            let _ = std::io::stderr().write_all(&std::fs::read(&path)?);
+            return Ok(sys::exit_code(status));
+        }
+        if off && id.is_none() {
+            say(&format!("Heavy is off, so this started at once. Its output goes to {}", path.display()));
+            return Ok(0);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 fn wait(cfg: &Config, id: i64, started: bool) -> Res<i32> {
     let mut s = Store::open(cfg)?;
     loop {
         let procs = sys::processes()?;
         let job = s.locked(|t| {
             t.reap(cfg, &procs)?;
-            t.job(id)
+            let mut job = t.job(id)?;
+            if let Some(j) = &mut job {
+                jobs::refresh(cfg, t, j)?;
+            }
+            Ok(job)
         })?;
         let Some(j) = job else {
             say("no such job");
@@ -395,7 +483,12 @@ fn wait(cfg: &Config, id: i64, started: bool) -> Res<i32> {
                 return Ok(EX_DEADLOCK);
             }
             "parked" => {
-                say(&format!("#{id} needs a decision from the user: {}", j.note));
+                if j.note.starts_with(jobs::ROOM_NOW) {
+                    say(&format!("#{id}: {}. Do that now; the user doesn't have to decide anything", j.note));
+                } else {
+                    say(&format!("#{id} needs a decision from the user: {}", j.note));
+                    say(&jobs::choices(id));
+                }
                 return Ok(EX_DECISION);
             }
             state => {
@@ -446,7 +539,7 @@ fn approve(cfg: &Config, id: i64) -> Res<i32> {
         t.log_job(cfg, &j, "approved", "memory check waived")?;
         say(&format!("#{id} approved; it starts when nothing else is running"));
         if j.state == "parked" {
-            say(&format!("nothing is standing by for it, so now run `heavy resume {id}` in the background"));
+            say(&format!("nothing is standing by for it, so now run {}", jobs::resume_command(id)));
         }
         Ok(0)
     })
@@ -510,8 +603,12 @@ fn status(cfg: &Config, json: bool) -> Res<i32> {
     let procs = sys::processes()?;
     let (active, recent) = Store::open(cfg)?.locked(|t| {
         t.reap(cfg, &procs)?;
+        let mut active = t.jobs(&format!("WHERE state IN {ACTIVE} ORDER BY state='queued', state='parked', prio DESC, id"), [])?;
+        for j in &mut active {
+            jobs::refresh(cfg, t, j)?;
+        }
         Ok((
-            t.jobs(&format!("WHERE state IN {ACTIVE} ORDER BY state='queued', state='parked', prio DESC, id"), [])?,
+            active,
             t.jobs(&format!("WHERE state NOT IN {ACTIVE} ORDER BY ended DESC LIMIT 5"), [])?,
         ))
     })?;
@@ -546,7 +643,7 @@ fn status(cfg: &Config, json: bool) -> Res<i32> {
 
 /// Agents need the user's word for these; a person typing in a terminal doesn't.
 fn users_call(what: &str, user_said_so: bool) -> bool {
-    let agent = ["CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID"].iter().any(|k| std::env::var_os(k).is_some());
+    let agent = agents::is_agent();
     if agent && !user_said_so {
         say(&format!("this is the user's call. If they asked for it: `{what} --user-said-so`"));
     }
@@ -596,13 +693,16 @@ fn print(text: Res<String>) -> Res<i32> {
 fn main() {
     let cfg = Config::load();
     let result = match Cli::parse().cmd {
-        Cmd::Run { mem, exclusive, stays_open, independent, name, again, retry_crash, command } => {
+        // Inside a job, the job itself already runs apart from the agent's command.
+        Cmd::Run { background: true, .. } if std::env::var_os("HEAVY_TICKET").is_none() => in_background(&cfg, None),
+        Cmd::Resume { id, background: true, .. } => in_background(&cfg, Some(id)),
+        Cmd::Run { mem, exclusive, stays_open, independent, name, again, retry_crash, command, .. } => {
             run(&cfg, Request { mem, exclusive, service: stays_open, apart: independent, name, again, retry_crash, argv: command })
         }
         Cmd::Status { json } => status(&cfg, json),
         Cmd::Wait { id, started } => wait(&cfg, id, started),
         Cmd::CarryOn { id } => carry_on(&cfg, id),
-        Cmd::Resume { id, approved_by_user } => resume(&cfg, id, approved_by_user),
+        Cmd::Resume { id, approved_by_user, .. } => resume(&cfg, id, approved_by_user),
         Cmd::Cancel { id, user_said_so } => cancel(&cfg, id, user_said_so),
         Cmd::Approve { id } => approve(&cfg, id),
         Cmd::Bump { id } => bump(&cfg, id),
@@ -620,20 +720,37 @@ fn main() {
         Cmd::Off { until_app_opens, user_said_so } => {
             if users_call("heavy off", user_said_so) { turn_off(&cfg, until_app_opens) } else { Ok(EX_USAGE) }
         }
-        Cmd::Install => install::install(&cfg),
+        Cmd::Install { agents, user_said_so } => {
+            if agents.is_none() || users_call("heavy install --agents ...", user_said_so) { install::install(&cfg, agents) } else { Ok(EX_USAGE) }
+        }
+        Cmd::Agents { json, cmd: None } => install::list_agents(&cfg, json),
+        Cmd::Agents { cmd: Some(cmd), .. } => {
+            let (on, agents, user_said_so) = match cmd {
+                AgentsCmd::On { agents, user_said_so } => (true, agents, user_said_so),
+                AgentsCmd::Off { agents, user_said_so } => (false, agents, user_said_so),
+            };
+            let what = format!("heavy agents {} ...", if on { "on" } else { "off" });
+            if users_call(&what, user_said_so) { install::set_agents(&cfg, &agents, on) } else { Ok(EX_USAGE) }
+        }
         Cmd::Uninstall { delete_data, user_said_so } => {
             if users_call("heavy uninstall", user_said_so) { install::uninstall(&cfg, delete_data) } else { Ok(EX_USAGE) }
         }
         Cmd::Snapshot { record } => print(snapshot::snapshot(&cfg, record)),
         Cmd::History { hours } => print(snapshot::history(&cfg, hours)),
-        Cmd::Hook => {
-            hook::main(&cfg);
+        Cmd::Rules => print(install::general_rules(&cfg)),
+        Cmd::Hook { agent } => {
+            hook::main(&cfg, agent);
             Ok(0)
         }
     };
     let code = result.unwrap_or_else(|e| {
         if sys::stop_requested() {
             return EX_CANCELLED;
+        }
+        let text = e.to_string().to_lowercase();
+        if ["readonly", "read-only", "unable to open", "not permitted", "permission denied"].iter().any(|w| text.contains(w)) {
+            say("If your commands run in a sandbox, ask to run `heavy` outside it: it has to see the whole computer and \
+                 write to its own folder.");
         }
         say(&format!("Heavy, the resource manager, is unavailable ({e}). Light work can continue; hold heavy work and tell the user."));
         EX_MANAGER

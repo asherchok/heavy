@@ -74,27 +74,79 @@ struct MainView: View {
 /// The first time someone opens the app from the disk image, the command it reads isn't there yet.
 struct SetUpView: View {
     let monitor: Monitor
+    @State private var unticked: Set<String> = []
+
+    private var chosen: [String] {
+        monitor.agents.filter { $0.problem.isEmpty && !unticked.contains($0.key) }.map(\.key)
+    }
 
     var body: some View {
-        ContentUnavailableView {
-            VStack(spacing: 12) {
+        ScrollView {
+            VStack(spacing: 16) {
                 if let cat = Artwork.chunky {
-                    Image(nsImage: cat).resizable().interpolation(.high).scaledToFit().frame(width: 160)
+                    Image(nsImage: cat).resizable().interpolation(.high).scaledToFit().frame(width: 140)
                         .accessibilityHidden(true)
                 }
                 Text("Set up Heavy").font(.title2.bold())
-            }
-        } description: {
-            Text("""
-                This installs the heavy command in ~/.local/bin. If you use Claude Code, it also adds a section to \
-                ~/.claude/CLAUDE.md and a hook to its settings, so your sessions ask Heavy before starting big jobs. \
-                To undo it, run “heavy uninstall” in a terminal.
-                """)
-        } actions: {
-            Button("Set up Heavy") { Task { await monitor.setUpCommand() } }
+                if monitor.agents.isEmpty {
+                    Text("Heavy found no coding agents on this Mac. You can add them later in Settings.")
+                } else {
+                    Text("Which of these should ask Heavy before starting big jobs?")
+                    VStack(alignment: .leading, spacing: 12) {
+                        ForEach(monitor.agents) { agent in
+                            Toggle(isOn: Binding(get: { agent.problem.isEmpty && !unticked.contains(agent.key) },
+                                                 set: { if $0 { unticked.remove(agent.key) } else { unticked.insert(agent.key) } })) {
+                                AgentLabel(agent: agent)
+                            }
+                            .disabled(!agent.problem.isEmpty)
+                        }
+                    }
+                    .toggleStyle(.checkbox)
+                    .padding(16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(nsColor: .controlBackgroundColor), in: .rect(cornerRadius: 10))
+                }
+                Button("Set up Heavy") {
+                    Task { await monitor.setUpCommand(agents: monitor.agents.isEmpty ? nil : chosen) }
+                }
                 .buttonStyle(.borderedProminent)
-                .disabled(monitor.settingUp)
+                .controlSize(.large)
+                .disabled(monitor.settingUp || (!monitor.agents.isEmpty && chosen.isEmpty))
+                Text("""
+                    Heavy adds a section to each one's instructions and a check on its commands. It keeps copies of the \
+                    files it changes, and you can change your mind in Settings. It also puts the heavy command in \
+                    ~/.local/bin.
+                    """)
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: 460)
+            .padding(24)
+            .frame(maxWidth: .infinity)
         }
+        .task { await monitor.readAgents() }
+    }
+}
+
+/// An agent's name, and what the user should know before choosing it.
+struct AgentLabel: View {
+    let agent: CodingAgent
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(verbatim: agent.name)
+            Group {
+                if !agent.problem.isEmpty {
+                    Text("Can't be used yet: \(agent.problem)")
+                } else {
+                    if !agent.tried { Text("Not fully tested yet") }
+                    if !agent.note.isEmpty { Text(verbatim: agent.note) }
+                }
+            }
+            .font(.caption).foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .multilineTextAlignment(.leading)
     }
 }
 
@@ -202,7 +254,8 @@ private struct AttentionCard: View {
     var body: some View {
         let skipped = monitor.sessions.filter(\.skippedHeavy)
         let asking = monitor.active.filter { $0.asked && !$0.approved && $0.state != "running" }
-        if !skipped.isEmpty || !asking.isEmpty || !monitor.machine.isOn {
+        let new = monitor.agents.filter(\.isUndecided)
+        if !skipped.isEmpty || !asking.isEmpty || !monitor.machine.isOn || !new.isEmpty {
             Card(title: "Needs your attention") {
                 if !monitor.machine.isOn {
                     Label("Heavy is off. Jobs start at once, without a memory check.", systemImage: "power")
@@ -213,6 +266,15 @@ private struct AttentionCard: View {
                 ForEach(skipped) { group in
                     Label("\(group.name) is using \(memoryText(group.looseMb)) without going through Heavy",
                           systemImage: "exclamationmark.triangle.fill")
+                }
+                if !new.isEmpty {
+                    HStack {
+                        Label("These don't use Heavy yet: \(new.map(\.name).formatted(.list(type: .and)))", systemImage: "plus.circle")
+                        Spacer()
+                        SettingsLink { Text("Choose…") }
+                        Button("Not now") { Task { await monitor.use(new, on: false) } }
+                    }
+                    .controlSize(.small)
                 }
             }
         }

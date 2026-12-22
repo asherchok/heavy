@@ -1,6 +1,7 @@
-//! Claude Code PreToolUse hook: send known heavy shell commands through `heavy run`.
+//! What agents ask before running a command: sends known heavy shell commands through `heavy run`.
 //!
 //! Anything it can't understand is allowed, so a bug here can't stop ordinary work.
+use crate::agents::{session_id, Agent, Background};
 use crate::config::Config;
 use crate::{rules, sims};
 use std::io::{Read, Write};
@@ -285,7 +286,12 @@ pub fn main_program(cfg: &Config, argv: &[String]) -> Option<String> {
 }
 
 /// Why to block the command, or None.
-fn check(cfg: &Config, command: &str, background: bool, depth: usize) -> Option<Block> {
+fn check(cfg: &Config, agent: Agent, command: &str, background: bool, depth: usize) -> Option<Block> {
+    // Only agents with such a setting are asked to use it.
+    let (background, how) = match agent.background() {
+        Background::Setting(name) => (background, format!(" with {name}: true")),
+        Background::Unknown => (true, String::new()),
+    };
     for raw in segments(command)? {
         let seg = strip_prefix(&raw);
         let Some(first) = seg.first() else { continue };
@@ -299,55 +305,98 @@ fn check(cfg: &Config, command: &str, background: bool, depth: usize) -> Option<
             if sub == "sim" {
                 if seg.iter().any(|a| a == "--wait") && !background {
                     return block(prog, "waiting for a simulator must run in the background",
-                        "Waiting for a simulator can take a long time. Run it again with run_in_background: \
-                         true; Heavy, the resource manager, wakes you when it's yours.".into());
+                        format!("Waiting for a simulator can take a long time. Run it again{how}; \
+                         Heavy, the resource manager, wakes you when it's yours."));
                 }
             } else if ["run", "resume", "wait"].contains(&sub) && !background && !help {
                 return block(prog, "Heavy jobs must run in the background", format!(
-                    "Heavy, the resource manager, may keep `heavy {sub}` waiting a long time. Run it again with run_in_background: true; \
+                    "Heavy, the resource manager, may keep `heavy {sub}` waiting a long time. Run it again{how}; \
                      you will be woken when it finishes, so don't poll."
                 ));
             }
         } else if let Some(command) = inner(seg).filter(|_| depth < 3) {
-            if let Some(b) = check(cfg, command, background, depth + 1) {
+            if let Some(b) = check(cfg, agent, command, background, depth + 1) {
                 return Some(b);
             }
         } else if is_heavy(cfg, seg) {
             return block(prog, crate::report::NEEDS_HEAVY, format!(
                 "Heavy, this computer's resource manager, stopped this: `{prog}` needs a lot of memory or \
-                 CPU, and Heavy decides when there is room for it. Submit it to Heavy as: heavy run --mem <peak estimate, e.g. 8G> -- <command>, with \
-                 run_in_background: true. Add --exclusive for performance tests. For compound commands \
+                 CPU, and Heavy decides when there is room for it. Submit it to Heavy as: heavy run --mem <peak estimate, e.g. 8G> -- <command>{}. Add --exclusive for performance tests. For compound commands \
                  use: heavy run -- bash -c '...'. `heavy status` shows what Heavy is running \
                  and who is waiting. Don't work around this; ask the user if Heavy is a problem. When you \
-                 mention it, say \"Heavy, the resource manager\", not \"the queue\"."
+                 mention it, say \"Heavy, the resource manager\", not \"the queue\".",
+                match agent.background() {
+                    Background::Setting(_) => format!(",{how}"),
+                    Background::Unknown => ". It may wait a long time for room, so add --background after `heavy run`, and run it \
+                        outside any sandbox, because Heavy has to see the whole computer. If it gets cut off, it tells \
+                        you how to carry on".into(),
+                }
             ));
         }
     }
     None
 }
 
-pub fn main(cfg: &Config) {
+/// The shell command an agent is about to run. Agents name things differently, and some send the input as text.
+fn command_in(tool: &str, input: &serde_json::Value) -> Option<String> {
+    if !["Bash", "bash", "Shell", "shell", "run_shell_command", "run_command"].contains(&tool) {
+        return None;
+    }
+    match if tool == "run_command" { &input["CommandLine"] } else { &input["command"] } {
+        serde_json::Value::String(c) => Some(c.clone()),
+        serde_json::Value::Array(words) => {
+            let words: Vec<String> = words.iter().filter_map(|w| w.as_str().map(String::from)).collect();
+            inner(&words).cloned().or_else(|| Some(words.join(" ")))
+        }
+        _ => None,
+    }
+}
+
+pub fn main(cfg: &Config, agent: Agent) {
+    if !objects(cfg, agent) && agent == Agent::Antigravity {
+        // It refuses the command unless told otherwise, whatever its documentation says. This isn't its
+        // "auto_approve": the user is still asked wherever they normally would be.
+        let _ = writeln!(std::io::stdout(), r#"{{"decision":"allow"}}"#);
+    }
+}
+
+/// Reads what the agent is about to do, and tells it if Heavy objects.
+fn objects(cfg: &Config, agent: Agent) -> bool {
     let mut text = String::new();
     if cfg.is_off() || std::io::stdin().read_to_string(&mut text).is_err() {
-        return;
+        return false;
     }
-    let Ok(data) = serde_json::from_str::<serde_json::Value>(&text) else { return };
-    let (input, session) = (&data["tool_input"], data["session_id"].as_str().unwrap_or(""));
-    let background = input["run_in_background"] == true;
-    let blocked = match data["tool_name"].as_str() {
-        Some("Bash") => input["command"].as_str().and_then(|c| {
-            check(cfg, c, background, 0).or_else(|| {
-                block("simctl", "could touch another session's simulator", other_sessions_sim(cfg, c, session)?)
-            })
-        }),
-        Some("mcp__Claude_Code_iOS_Simulator__control") => sim_tool(cfg, input, session)
-            .and_then(|why| block("simulator tool", "that simulator isn't this session's to use", why)),
-        _ => None,
+    let Ok(mut data) = serde_json::from_str::<serde_json::Value>(&text) else { return false };
+    if agent == Agent::Antigravity && data["toolCall"].is_object() {
+        data["tool_name"] = data["toolCall"]["name"].take();
+        data["tool_input"] = data["toolCall"]["args"].take();
+        data["session_id"] = data["conversationId"].take();
+    }
+    let either = |a: &str, b: &str| if data[a].is_null() { data[b].clone() } else { data[a].clone() };
+    let tool = either("tool_name", "toolName");
+    let tool = tool.as_str().unwrap_or("");
+    let mut input = either("tool_input", "toolArgs");
+    if let Some(inside) = input.as_str().and_then(|t| serde_json::from_str(t).ok()) {
+        input = inside;
+    }
+    // The commands an agent runs must give the same session as its hook does.
+    let session = match agent {
+        Agent::Claude | Agent::OpenCode | Agent::Antigravity => data["session_id"].as_str().unwrap_or("").to_string(),
+        _ => session_id(),
     };
-    if let Some(b) = blocked {
-        let reply = serde_json::json!({"hookSpecificOutput": {
-            "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": b.why}});
-        let _ = writeln!(std::io::stdout(), "{reply}");
-        crate::report::note(cfg, session, "blocked", &b.program, b.detail);
-    }
+    let background = matches!(agent.background(), Background::Setting(name) if input[name] == true);
+    let blocked = if tool == "mcp__Claude_Code_iOS_Simulator__control" {
+        sim_tool(cfg, &input, &session)
+            .and_then(|why| block("simulator tool", "that simulator isn't this session's to use", why))
+    } else {
+        command_in(tool, &input).and_then(|c| {
+            check(cfg, agent, &c, background, 0).or_else(|| {
+                block("simctl", "could touch another session's simulator", other_sessions_sim(cfg, &c, &session)?)
+            })
+        })
+    };
+    let Some(b) = blocked else { return false };
+    let _ = writeln!(std::io::stdout(), "{}", agent.refusal(&b.why));
+    crate::report::note(cfg, &session, "blocked", &b.program, b.detail);
+    true
 }

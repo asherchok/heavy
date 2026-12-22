@@ -108,6 +108,32 @@ final class ButtonTests {
         #expect(earlier.contains("Nothing recorded"))
     }
 
+    /// The command changes agents' settings in the home folder, so this gives it a throwaway one.
+    @Test func choosingAgents() async throws {
+        let home = folder.appending(path: "home"), files = FileManager.default
+        for name in [".claude", ".codex", ".local/bin"] {
+            try files.createDirectory(at: home.appending(path: name), withIntermediateDirectories: true)
+        }
+        try files.copyItem(at: HeavyCommand.installed, to: home.appending(path: ".local/bin/heavy"))
+        let real = ProcessInfo.processInfo.environment["HOME"]
+        let folders = ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "COPILOT_HOME", "OPENCODE_CONFIG_DIR"]
+        folders.forEach { unsetenv($0) }
+        setenv("HOME", home.path, 1)
+        defer { if let real { setenv("HOME", real, 1) } }
+        let monitor = Monitor()
+        await monitor.readAgents()
+        #expect(monitor.agents.map(\.key) == ["claude", "codex"])
+        #expect(monitor.agents.filter(\.isUndecided).count == 2)
+        let codex = try #require(monitor.agents.last)
+        await monitor.use([codex], on: true)
+        #expect(monitor.notice == nil)
+        #expect(monitor.agents.map(\.on) == [false, true])
+        #expect(files.fileExists(atPath: home.path + "/.codex/AGENTS.md"))
+        await monitor.use([codex], on: false)
+        #expect(!files.fileExists(atPath: home.path + "/.codex/AGENTS.md"))
+        #expect(monitor.agents.last?.isUndecided == false)
+    }
+
     @Test func aFailedButtonExplainsWhy() async throws {
         let monitor = Monitor()
         _ = try submit("13G", "1", session: "gone")

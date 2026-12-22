@@ -154,6 +154,38 @@ fn shortage(cfg: &Config, t: &Tx, j: &Job) -> Res<Option<String>> {
     }))
 }
 
+pub const ROOM_NOW: &str = "there is enough memory now";
+
+/// A paused job's reason dates from when it was paused. Say how things are now instead.
+pub fn refresh(cfg: &Config, t: &Tx, j: &mut Job) -> Res<()> {
+    if j.state == "parked" && j.asked.is_some() {
+        j.note = shortage(cfg, t, j)?.unwrap_or_else(|| {
+            format!("{ROOM_NOW}, but nothing is standing by to start it: run {}", resume_command(j.id))
+        });
+    }
+    Ok(())
+}
+
+/// How this agent should put a job back in line. Only some can keep a command running in the background.
+pub fn resume_command(id: i64) -> String {
+    if ["CLAUDE_CODE_SESSION_ID", "OPENCODE_SESSION_ID"].iter().any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty())) {
+        format!("`heavy resume {id}` in the background")
+    } else {
+        format!("`heavy resume {id} --background`")
+    }
+}
+
+/// What to do about a job that needs the user.
+pub fn choices(id: i64) -> String {
+    format!(
+        "FIRST run {}: it keeps the job in line and starts it by \
+         itself once memory frees up. THEN ask the user to choose: (a) close something, and it starts \
+         on its own; (b) run anyway and accept slowdowns: `heavy approve {id}`; (c) drop it: \
+         `heavy cancel {id}`. If they are away, leave the resumed job waiting, get on with work that \
+         doesn't depend on it, and mention it in your report.", resume_command(id)
+    )
+}
+
 pub fn sleep(seconds: f64) {
     let end = Instant::now() + Duration::from_secs_f64(seconds);
     while Instant::now() < end && !sys::stop_requested() {
@@ -346,20 +378,14 @@ pub fn drive(cfg: &Config, s: &mut Store, id: i64) -> Res<i32> {
                 say(&format!(
                     "#{id} can't start: your own #{} ({}) is ahead of it, idle, and keeping it from starting. If #{} is \
                      something you keep open, like an emulator or server, run `heavy stays-open {}` and then \
-                     `heavy resume {id}` in the background. If it has hung, `heavy cancel {}`. If it is just slow, \
-                     only resume #{id}.", b.id, b.name, b.id, b.id, b.id));
+                     {}. If it has hung, `heavy cancel {}`. If it is just slow, \
+                     only resume #{id}.", b.id, b.name, b.id, b.id, resume_command(id), b.id));
                 return Ok(EX_DEADLOCK);
             }
             Turn::Ask(why) => {
                 say(&format!("#{id} NEEDS A DECISION FROM THE USER: {why}. Tell them this comes from Heavy, the resource manager."));
                 say(&format!("Biggest users of memory now: {}.", top_apps()?));
-                say(&format!(
-                    "FIRST run `heavy resume {id}` in the background: it keeps the job in line and starts it by \
-                     itself once memory frees up. THEN ask the user to choose: (a) close something, and it starts \
-                     on its own; (b) run anyway and accept slowdowns: `heavy approve {id}`; (c) drop it: \
-                     `heavy cancel {id}`. If they are away, leave the resumed job waiting, get on with work that \
-                     doesn't depend on it, and mention it in your report."
-                ));
+                say(&choices(id));
                 return Ok(EX_DECISION);
             }
         }

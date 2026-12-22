@@ -701,8 +701,8 @@ fn seek(cfg: &Config, s: &mut Store, w: &Want, ticket: Option<i64>) -> Res<i32> 
                 let text = why.join("; ");
                 if w.wait_id.is_none() {
                     say(&format!("no simulator for you right now. {text}."));
-                    say("Your options: run the same command with --wait and run_in_background: true, and Heavy wakes you \
-                         when one is yours; ask for a broader --device if any model would do; or do other work first.");
+                    say("Your options: run the same command with --wait, in the background, and it ends when one is \
+                         yours; ask for a broader --device if any model would do; or do other work first.");
                     return Ok(EX_BUSY);
                 }
                 if !deadlock {
