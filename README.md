@@ -30,10 +30,10 @@ is a newer version, which you can turn off in its settings.
 
 > The first release isn't out yet. Until then, [build it yourself](#build-it-yourself).
 
-Heavy sets itself up in the [coding agents](#coding-agents) it finds on your computer.
+Heavy works with several [coding agents](#coding-agents), and you choose which.
 
 **Mac:** download [Heavy.dmg](https://github.com/asherchok/heavy/releases/latest/download/Heavy.dmg), drag Heavy to
-Applications, open it and click **Set up Heavy**. The app needs macOS 14 or later.
+Applications, open it, tick the agents that should use Heavy and click **Set up Heavy**. The app needs macOS 14 or later.
 
 **Linux, or a Mac from the terminal.** Run the same command again to update:
 
@@ -41,7 +41,10 @@ Applications, open it and click **Set up Heavy**. The app needs macOS 14 or late
 curl -fsSL https://github.com/asherchok/heavy/releases/latest/download/get.sh | sh
 ```
 
-Restart open sessions afterwards, so they know about Heavy. If you add another agent later, run `heavy install`.
+Restart open sessions afterwards, so they know about Heavy.
+
+To choose which agents use Heavy, open the app's Settings, or run `heavy agents` to see them and
+`heavy agents off cursor` or `heavy agents on codex` to change one. Updating Heavy never adds it to an agent by itself.
 
 ### What it changes
 
@@ -59,9 +62,10 @@ undoes all three.
 |---|---|---|---|
 | Claude Code | Yes | Yes | Yes, in daily use |
 | OpenCode 2 | Yes | Yes | Yes, with a pretend model |
-| Codex | Yes | Yes, once you approve the hook with `/hooks` | Not yet |
+| Codex | Yes | Yes, once you approve the hook with `/hooks` | Yes, in the ChatGPT desktop app |
 | Copilot CLI | Yes | Yes | Not yet |
 | Gemini CLI | Yes | Yes | Not yet |
+| Antigravity | Yes | Yes | Yes, the desktop app. The terminal version with a pretend model |
 | Cursor | Only when a command is caught | Yes | Not yet |
 
 "Not yet" means the setup follows the agent's documentation and has automated tests, but nobody has used it for real. Reports are welcome.

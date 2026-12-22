@@ -54,6 +54,15 @@ struct Job: Decodable, Equatable, Identifiable, Sendable {
     var folder: String { (cwd as NSString).lastPathComponent }
 }
 
+/// A coding agent on this Mac, as `heavy agents` reports it.
+struct CodingAgent: Decodable, Equatable, Identifiable, Sendable {
+    var key, name, note, problem: String
+    var on, declined, tried: Bool
+    var id: String { key }
+    /// Heavy could be used here, and the user hasn't said yes or no.
+    var isUndecided: Bool { !on && !declined && problem.isEmpty }
+}
+
 struct History: Decodable, Equatable, Sendable {
     var bucketSeconds: Double
     var samples: [Sample]
@@ -86,7 +95,7 @@ enum HeavyError: LocalizedError {
 
 /// All rules live in the `heavy` command; the app only reads what it reports.
 enum HeavyCommand {
-    private static let installed = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".local/bin/heavy")
+    static let installed = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".local/bin/heavy")
 
     /// The copy inside the app, which can install itself. Development builds may not have one.
     static let bundled: URL? = {
@@ -94,8 +103,8 @@ enum HeavyCommand {
         return FileManager.default.isExecutableFile(atPath: url.path) ? url : nil
     }()
 
-    static func read<T: Decodable & Sendable>(_ type: T.Type, _ arguments: [String]) async throws -> T {
-        let data = try await run(arguments)
+    static func read<T: Decodable & Sendable>(_ type: T.Type, _ arguments: [String], program: URL = installed) async throws -> T {
+        let data = try await run(arguments, program: program)
         return try await Task.detached(priority: .utility) {
             let decoder = JSONDecoder()
             decoder.keyDecodingStrategy = .convertFromSnakeCase

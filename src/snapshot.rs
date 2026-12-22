@@ -16,10 +16,11 @@ const SAMPLE_EVERY: f64 = 10.0;
 const KEEP_DAYS: f64 = 7.0;
 /// AI work outside Heavy is worth pointing out from this size.
 const LOOSE_MB: f64 = 1024.0;
-const AI_APPS: &[&str] = &["Claude", "ChatGPT", "Codex", "Ollama", "ComfyUI", "LM Studio", "Cursor", "Superset"];
+const AI_APPS: &[&str] = &["Claude", "ChatGPT", "Codex", "Ollama", "ComfyUI", "LM Studio", "Cursor", "Superset",
+                          "Antigravity"];
 const AI_COMMANDS: &[(&str, &str)] = &[("claude", "Claude Code"), ("codex", "Codex"), ("opencode", "OpenCode"),
                                        ("gemini", "Gemini CLI"), ("aider", "Aider"), ("copilot", "Copilot CLI"),
-                                       ("cursor-agent", "Cursor")];
+                                       ("cursor-agent", "Cursor"), ("agy", "Antigravity CLI"), ("Antigravity", "Antigravity")];
 
 #[derive(Clone, Serialize)]
 struct Session {
@@ -254,8 +255,12 @@ fn open_history(cfg: &Config) -> Res<Connection> {
 fn load_jobs(cfg: &Config, procs: &Procs, recent: usize) -> Res<(Vec<Job>, Vec<Job>)> {
     Store::open(cfg)?.locked(|t| {
         t.reap(cfg, procs)?;
+        let mut active = t.jobs(&format!("WHERE state IN {ACTIVE} ORDER BY state='queued', state='parked', prio DESC, id"), [])?;
+        for j in &mut active {
+            crate::jobs::refresh(cfg, t, j)?;
+        }
         Ok((
-            t.jobs(&format!("WHERE state IN {ACTIVE} ORDER BY state='queued', state='parked', prio DESC, id"), [])?,
+            active,
             t.jobs(&format!("WHERE state NOT IN {ACTIVE} ORDER BY ended DESC LIMIT {recent}"), [])?,
         ))
     })

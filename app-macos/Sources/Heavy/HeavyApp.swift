@@ -21,7 +21,7 @@ struct HeavyApp: App {
         } label: {
             MenuBarCat(machine: delegate.monitor.machine)
         }
-        Settings { SettingsView() }
+        Settings { SettingsView(monitor: delegate.monitor) }
     }
 }
 
@@ -101,20 +101,51 @@ enum QuitChoice: String, CaseIterable, Identifiable {
     }
 }
 
-private struct SettingsView: View {
+struct SettingsView: View {
+    let monitor: Monitor
     @AppStorage(QuitChoice.key) private var choice = QuitChoice.ask
     @AppStorage(Updates.automaticKey) private var checks = true
+    @State private var changing = false
 
     var body: some View {
         Form {
-            Picker("When I quit the app", selection: $choice) {
-                ForEach(QuitChoice.allCases) { Text($0.title).tag($0) }
+            Section {
+                if monitor.agents.isEmpty { Text("No coding agents found").foregroundStyle(.secondary) }
+                ForEach(monitor.agents) { agent in
+                    Toggle(isOn: Binding(get: { agent.on }, set: { on in change(agent, on: on) })) { AgentLabel(agent: agent) }
+                        .disabled(changing || monitor.isMissing || (!agent.on && !agent.problem.isEmpty))
+                }
+            } header: {
+                Text("Coding agents that use Heavy")
+            } footer: {
+                Text("Restart open sessions after a change. An agent that is off can start big jobs without waiting for memory.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
-            .pickerStyle(.radioGroup)
-            Toggle("Check GitHub for updates once a day", isOn: $checks)
+            Section {
+                Picker("When I quit the app", selection: $choice) {
+                    ForEach(QuitChoice.allCases) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.radioGroup)
+                Toggle("Check GitHub for updates once a day", isOn: $checks)
+            }
         }
-        .padding(20)
-        .fixedSize()
+        .formStyle(.grouped)
+        .frame(width: 480)
+        .frame(minHeight: 420, idealHeight: 640)
+        .task { await monitor.readAgents() }
+        .alert("Heavy", isPresented: Binding(get: { monitor.notice != nil }, set: { if !$0 { monitor.notice = nil } })) {
+            Button("OK") {}
+        } message: {
+            Text(verbatim: monitor.notice ?? "")
+        }
+    }
+
+    private func change(_ agent: CodingAgent, on: Bool) {
+        changing = true
+        Task {
+            await monitor.use([agent], on: on)
+            changing = false
+        }
     }
 }
 

@@ -5,9 +5,10 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, PartialEq, Debug, clap::ValueEnum)]
-pub enum Agent { Claude, Codex, Copilot, Cursor, Gemini, OpenCode }
+pub enum Agent { Claude, Codex, Copilot, Cursor, Gemini, Antigravity, OpenCode }
 
-pub const ALL: [Agent; 6] = [Agent::Claude, Agent::Codex, Agent::Copilot, Agent::Cursor, Agent::Gemini, Agent::OpenCode];
+pub const ALL: [Agent; 7] = [Agent::Claude, Agent::Codex, Agent::Copilot, Agent::Cursor, Agent::Gemini, Agent::Antigravity,
+                            Agent::OpenCode];
 
 /// How an agent runs a slow command without waiting for it.
 pub enum Background {
@@ -25,6 +26,7 @@ impl Agent {
             Agent::Copilot => "Copilot CLI",
             Agent::Cursor => "Cursor",
             Agent::Gemini => "Gemini CLI",
+            Agent::Antigravity => "Antigravity",
             Agent::OpenCode => "OpenCode",
         }
     }
@@ -37,6 +39,7 @@ impl Agent {
             Agent::Copilot => "copilot",
             Agent::Cursor => "cursor",
             Agent::Gemini => "gemini",
+            Agent::Antigravity => "antigravity",
             Agent::OpenCode => "open-code",
         }
     }
@@ -49,6 +52,7 @@ impl Agent {
             Agent::Copilot => ("COPILOT_HOME", ".copilot"),
             Agent::Cursor => ("", ".cursor"),
             Agent::Gemini => ("", ".gemini"),
+            Agent::Antigravity => ("", ".gemini/config"),
             Agent::OpenCode => ("OPENCODE_CONFIG_DIR", ".config/opencode"),
         };
         std::env::var_os(var).filter(|d| !var.is_empty() && !d.is_empty()).map(PathBuf::from).unwrap_or_else(|| home.join(usual))
@@ -61,8 +65,24 @@ impl Agent {
             Agent::Codex => &["AGENTS.override.md", "AGENTS.md"], // it reads only the first that has text
             Agent::Copilot => &["copilot-instructions.md"],
             Agent::Cursor => &[],
+            Agent::Antigravity => &["../GEMINI.md"], // the same file as Gemini CLI's
             Agent::Gemini => &["GEMINI.md"],
             Agent::OpenCode => &["AGENTS.md"],
+        }
+    }
+
+    /// Someone has used Heavy with the real agent and a real model, from asking to getting the result.
+    pub fn tried(self) -> bool {
+        matches!(self, Agent::Claude | Agent::Codex | Agent::Antigravity)
+    }
+
+    /// What the user should know about this one.
+    pub fn note(self) -> &'static str {
+        match self {
+            Agent::Codex => "Codex asks you to approve Heavy's check: type /hooks in Codex.",
+            Agent::Cursor => "It hears of Heavy only when it tries to start a big job itself.",
+            Agent::OpenCode => "Tried with the real tool, but only with a pretend AI model.",
+            _ => "",
         }
     }
 
@@ -82,13 +102,14 @@ impl Agent {
             Agent::Copilot => serde_json::json!({"permissionDecision": "deny", "permissionDecisionReason": why}),
             Agent::Cursor => serde_json::json!({"permission": "deny", "agent_message": why,
                 "user_message": "Heavy, the resource manager, asked the agent to submit this job to it first."}),
-            Agent::Gemini | Agent::OpenCode => serde_json::json!({"decision": "deny", "reason": why}),
+            Agent::Gemini | Agent::Antigravity | Agent::OpenCode => serde_json::json!({"decision": "deny", "reason": why}),
         }
     }
 }
 
 /// Set by the agent in every command it runs.
-const SESSION_VARS: &[&str] = &["CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "OPENCODE_SESSION_ID", "HEAVY_SESSION"];
+const SESSION_VARS: &[&str] = &["CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "OPENCODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID",
+                               "HEAVY_SESSION"];
 
 /// Who is asking. Agents that don't say are known by their own process, which stays the same between commands.
 pub fn session_id() -> String {
@@ -116,6 +137,6 @@ pub fn session_id() -> String {
 
 /// An agent is running this command, rather than a person in a terminal.
 pub fn is_agent() -> bool {
-    SESSION_VARS[..3].iter().any(|k| std::env::var_os(k).is_some())
+    SESSION_VARS[..4].iter().any(|k| std::env::var_os(k).is_some())
         || (std::env::var_os("HEAVY_HOME").is_none() && sys::processes().is_ok_and(|p| outer_agent(&p).is_some()))
 }

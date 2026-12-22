@@ -327,7 +327,7 @@ fn check(cfg: &Config, agent: Agent, command: &str, background: bool, depth: usi
                  mention it, say \"Heavy, the resource manager\", not \"the queue\".",
                 match agent.background() {
                     Background::Setting(_) => format!(",{how}"),
-                    Background::Unknown => ". It may wait a long time for room, so run it in the background if you can, and \
+                    Background::Unknown => ". It may wait a long time for room, so add --background after `heavy run`, and run it \
                         outside any sandbox, because Heavy has to see the whole computer. If it gets cut off, it tells \
                         you how to carry on".into(),
                 }
@@ -339,10 +339,10 @@ fn check(cfg: &Config, agent: Agent, command: &str, background: bool, depth: usi
 
 /// The shell command an agent is about to run. Agents name things differently, and some send the input as text.
 fn command_in(tool: &str, input: &serde_json::Value) -> Option<String> {
-    if !["Bash", "bash", "Shell", "shell", "run_shell_command"].contains(&tool) {
+    if !["Bash", "bash", "Shell", "shell", "run_shell_command", "run_command"].contains(&tool) {
         return None;
     }
-    match &input["command"] {
+    match if tool == "run_command" { &input["CommandLine"] } else { &input["command"] } {
         serde_json::Value::String(c) => Some(c.clone()),
         serde_json::Value::Array(words) => {
             let words: Vec<String> = words.iter().filter_map(|w| w.as_str().map(String::from)).collect();
@@ -353,11 +353,25 @@ fn command_in(tool: &str, input: &serde_json::Value) -> Option<String> {
 }
 
 pub fn main(cfg: &Config, agent: Agent) {
+    if !objects(cfg, agent) && agent == Agent::Antigravity {
+        // It refuses the command unless told otherwise, whatever its documentation says. This isn't its
+        // "auto_approve": the user is still asked wherever they normally would be.
+        let _ = writeln!(std::io::stdout(), r#"{{"decision":"allow"}}"#);
+    }
+}
+
+/// Reads what the agent is about to do, and tells it if Heavy objects.
+fn objects(cfg: &Config, agent: Agent) -> bool {
     let mut text = String::new();
     if cfg.is_off() || std::io::stdin().read_to_string(&mut text).is_err() {
-        return;
+        return false;
     }
-    let Ok(data) = serde_json::from_str::<serde_json::Value>(&text) else { return };
+    let Ok(mut data) = serde_json::from_str::<serde_json::Value>(&text) else { return false };
+    if agent == Agent::Antigravity && data["toolCall"].is_object() {
+        data["tool_name"] = data["toolCall"]["name"].take();
+        data["tool_input"] = data["toolCall"]["args"].take();
+        data["session_id"] = data["conversationId"].take();
+    }
     let either = |a: &str, b: &str| if data[a].is_null() { data[b].clone() } else { data[a].clone() };
     let tool = either("tool_name", "toolName");
     let tool = tool.as_str().unwrap_or("");
@@ -367,7 +381,7 @@ pub fn main(cfg: &Config, agent: Agent) {
     }
     // The commands an agent runs must give the same session as its hook does.
     let session = match agent {
-        Agent::Claude | Agent::OpenCode => data["session_id"].as_str().unwrap_or("").to_string(),
+        Agent::Claude | Agent::OpenCode | Agent::Antigravity => data["session_id"].as_str().unwrap_or("").to_string(),
         _ => session_id(),
     };
     let background = matches!(agent.background(), Background::Setting(name) if input[name] == true);
@@ -381,8 +395,8 @@ pub fn main(cfg: &Config, agent: Agent) {
             })
         })
     };
-    if let Some(b) = blocked {
-        let _ = writeln!(std::io::stdout(), "{}", agent.refusal(&b.why));
-        crate::report::note(cfg, &session, "blocked", &b.program, b.detail);
-    }
+    let Some(b) = blocked else { return false };
+    let _ = writeln!(std::io::stdout(), "{}", agent.refusal(&b.why));
+    crate::report::note(cfg, &session, "blocked", &b.program, b.detail);
+    true
 }

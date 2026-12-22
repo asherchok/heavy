@@ -34,6 +34,7 @@ final class Monitor {
     private(set) var sessionNames: [String: String] = [:]
     private(set) var aiMb = 0.0
     private(set) var history: History?
+    private(set) var agents: [CodingAgent] = []
     private(set) var problem: String?
     private(set) var isMissing = false
     private(set) var commandVersion: String?
@@ -51,6 +52,7 @@ final class Monitor {
             while !Task.isCancelled {
                 await readSnapshot()
                 if round % 6 == 0 { await readHistory() }
+                if round % 60 == 0 { await readAgents() }
                 round += 1
                 try? await Task.sleep(for: .seconds(5))
             }
@@ -85,12 +87,27 @@ final class Monitor {
     func keep(_ simulator: Simulator) async { await act(["sim", "keep", simulator.udid]) }
 
     /// Installs or updates the command from the copy inside the app, like `heavy install` in a terminal.
-    func setUpCommand() async {
+    /// `agents` is the user's choice; without one, only the agents already using Heavy are refreshed.
+    func setUpCommand(agents: [String]? = nil) async {
         guard let program = HeavyCommand.bundled, !settingUp else { return }
         settingUp = true
         defer { settingUp = false }
-        do { try await HeavyCommand.run(["install"], program: program) } catch { notice = error.localizedDescription }
+        do { try await HeavyCommand.run(["install"] + (agents.map { ["--agents", $0.joined(separator: ","), "--user-said-so"] } ?? []), program: program) } catch { notice = error.localizedDescription }
         await appOpened()
+        await readAgents()
+    }
+
+    /// Asks the copy inside the app until the command is installed. Older commands don't know the question.
+    func readAgents() async {
+        let program = isMissing ? HeavyCommand.bundled ?? HeavyCommand.installed : HeavyCommand.installed
+        agents = (try? await HeavyCommand.read([CodingAgent].self, ["agents", "--json"], program: program)) ?? []
+    }
+
+    /// Adds Heavy to these agents or takes it out, and remembers the answer.
+    func use(_ agents: [CodingAgent], on: Bool) async {
+        guard !agents.isEmpty else { return }
+        await act(["agents", on ? "on" : "off"] + agents.map(\.key) + ["--user-said-so"])
+        await readAgents()
     }
 
     private func act(_ arguments: [String]) async {
