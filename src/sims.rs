@@ -319,7 +319,7 @@ fn no_room(cfg: &Config, t: &Tx, device: &str) -> Res<Option<String>> {
         return Ok(Some(format!("opening another needs {} plus a {} margin, and {} is available{also}",
                                gb(sim_mb(device)), gb(MARGIN_MB), gb(m.available_mb))));
     }
-    Ok((m.pressure >= 2).then(|| "macOS reports memory pressure".to_string()))
+    Ok((m.pressure >= 2).then(|| format!("{} reports memory pressure", sys::NAME)))
 }
 
 /// Why memory that just came free can't go to a new simulator yet: a job was waiting for it. Never for long,

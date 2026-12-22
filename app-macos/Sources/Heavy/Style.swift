@@ -44,6 +44,13 @@ enum AppVersion {
     static let number = value("CFBundleShortVersionString")
     static let build = value("CFBundleVersion")
 
+    static func isOlder(_ a: String, than b: String) -> Bool { parts(a).lexicographicallyPrecedes(parts(b)) }
+
+    private static func parts(_ version: String) -> [Int] {
+        let parts = version.split(separator: ".").map { Int($0) ?? 0 }
+        return parts + Array(repeating: 0, count: max(0, 3 - parts.count))
+    }
+
     private static func value(_ key: String) -> String {
         Bundle.main.object(forInfoDictionaryKey: key) as? String ?? "dev"
     }

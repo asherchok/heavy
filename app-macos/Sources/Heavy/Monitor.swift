@@ -35,7 +35,9 @@ final class Monitor {
     private(set) var aiMb = 0.0
     private(set) var history: History?
     private(set) var problem: String?
+    private(set) var isMissing = false
     private(set) var commandVersion: String?
+    private(set) var settingUp = false
     /// Something to tell the user after they pressed a button.
     var notice: String?
     private(set) var loaded = false
@@ -82,6 +84,15 @@ final class Monitor {
     /// Heavy won't close it or lend it out any more.
     func keep(_ simulator: Simulator) async { await act(["sim", "keep", simulator.udid]) }
 
+    /// Installs or updates the command from the copy inside the app, like `heavy install` in a terminal.
+    func setUpCommand() async {
+        guard let program = HeavyCommand.bundled, !settingUp else { return }
+        settingUp = true
+        defer { settingUp = false }
+        do { try await HeavyCommand.run(["install"], program: program) } catch { notice = error.localizedDescription }
+        await appOpened()
+    }
+
     private func act(_ arguments: [String]) async {
         notice = nil
         do { try await HeavyCommand.run(arguments) } catch { notice = error.localizedDescription }
@@ -110,8 +121,10 @@ final class Monitor {
             }
             aiMb = (sessions + aiApps).reduce(0) { $0 + $1.mb }
             problem = nil
+            isMissing = false
             loaded = true
         } catch {
+            if case HeavyError.notInstalled = error { isMissing = true } else { isMissing = false }
             problem = error.localizedDescription
         }
     }

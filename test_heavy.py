@@ -8,6 +8,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -339,13 +340,14 @@ class BusyProcessor(Together):
     knobs = {"HEAVY_STAGGER": "0.5", "HEAVY_PARK": "60"}
 
     def test_busy_processor_takes_turns(self):
-        # Uses no memory, and stops by itself after 15 seconds whatever happens.
-        burn = "for i in {1..%d}; do (while [ $SECONDS -lt 15 ]; do :; done) & done; wait" % os.cpu_count()
+        # Uses no memory, and stops by itself after 30 seconds whatever happens.
+        burn = "for i in {1..%d}; do (while [ $SECONDS -lt 30 ]; do :; done) & done; wait" % os.cpu_count()
         self.start("run", "--mem", "1G", "--", "bash", "-c", burn, session="hot")
         self.state(1, "running")
-        time.sleep(1)
         self.begin("b", "1G")
         self.state(2, "running")  # two may share it
+        load = lambda: sum(map(float, subprocess.run(["ps", "-A", "-o", "%cpu="], stdout=subprocess.PIPE, universal_newlines=True).stdout.split()))
+        self.until(lambda: load() > 75 * os.cpu_count(), "the load to show", 20)
         self.begin("c", "1G")
         self.stays_waiting(3, "processor is busy")
 
@@ -424,6 +426,8 @@ class Install(Base):
         self.assertTrue(rules.startswith(self.RULES))
         self.assertIn("Always call it \"Heavy\"", rules)
         self.assertNotIn("{GB}", rules)
+        self.assertEqual("heavy sim get" in rules, sys.platform == "darwin")
+        self.assertEqual("this Mac" in rules, sys.platform == "darwin")
         self.assertEqual(list(json.loads(settings)), ["zeta", "hooks", "alpha"])
         self.assertEqual(len(json.loads(settings)["hooks"]["PreToolUse"]), 2)
         self.assertEqual(self.cli("install")[0], 0)  # again changes nothing
@@ -574,6 +578,7 @@ class Report(Base):
 
 
 class Readings(Base):
+    @unittest.skipUnless(sys.platform == "darwin", "Linux reports this itself")
     def test_memory_in_use_by_apps_is_not_called_available(self):
         del self.env["HEAVY_FAKE_AVAIL"]
         s = self.status()
@@ -584,6 +589,19 @@ class Readings(Base):
         most = s["total_mb"] - in_use - mb("Pages wired down") + s["total_mb"] / 8 + 1500  # it moves between readings
         self.assertGreater(s["available_mb"], 0)
         self.assertLess(s["available_mb"], most)
+
+    @unittest.skipIf(sys.platform == "darwin", "needs Linux")
+    def test_linux_readings_match_the_system(self):
+        del self.env["HEAVY_FAKE_AVAIL"]
+        s = self.status()
+        with open("/proc/meminfo") as f:
+            m = {l.split(":")[0]: int(l.split()[1]) / 1024 for l in f}
+        self.assertAlmostEqual(s["total_mb"], m["MemTotal"], delta=1)
+        self.assertAlmostEqual(s["available_mb"], m["MemAvailable"], delta=1500)
+        hold = "x=b'x'*300000000; import time; time.sleep(4)"
+        self.cli("run", "--", "/usr/bin/python3", "-c", hold)
+        self.assertGreater(self.job(1)["peak"], 280)
+        self.assertLess(self.job(1)["peak"], 400)
 
     def test_work_handed_to_a_program_outside_the_job_is_counted(self):
         for name, real in (("ollama", "/bin/sleep"), ("llama-server", "/usr/bin/awk")):

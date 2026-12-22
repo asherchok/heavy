@@ -78,7 +78,7 @@ enum HeavyError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .notInstalled: "The heavy command isn't installed. Run install.sh in the heavy folder."
+        case .notInstalled: "The heavy command isn't installed. Get it from github.com/asherchok/heavy."
         case .failed(let why): why
         }
     }
@@ -86,6 +86,14 @@ enum HeavyError: LocalizedError {
 
 /// All rules live in the `heavy` command; the app only reads what it reports.
 enum HeavyCommand {
+    private static let installed = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".local/bin/heavy")
+
+    /// The copy inside the app, which can install itself. Development builds may not have one.
+    static let bundled: URL? = {
+        let url = Bundle.main.bundleURL.appending(path: "Contents/Helpers/heavy")
+        return FileManager.default.isExecutableFile(atPath: url.path) ? url : nil
+    }()
+
     static func read<T: Decodable & Sendable>(_ type: T.Type, _ arguments: [String]) async throws -> T {
         let data = try await run(arguments)
         return try await Task.detached(priority: .utility) {
@@ -96,9 +104,8 @@ enum HeavyCommand {
     }
 
     @discardableResult
-    static func run(_ arguments: [String]) async throws -> Data {
+    static func run(_ arguments: [String], program: URL = installed) async throws -> Data {
         try await Task.detached(priority: .utility) {
-            let program = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".local/bin/heavy")
             guard FileManager.default.isExecutableFile(atPath: program.path) else { throw HeavyError.notInstalled }
             let process = Process(), output = Pipe(), errors = Pipe()
             process.executableURL = program

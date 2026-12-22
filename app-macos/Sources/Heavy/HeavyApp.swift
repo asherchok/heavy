@@ -6,15 +6,18 @@ struct HeavyApp: App {
 
     var body: some Scene {
         Window("Heavy", id: "main") {
-            MainView(monitor: delegate.monitor).frame(minWidth: 820, minHeight: 520)
+            MainView(monitor: delegate.monitor, updates: delegate.updates).frame(minWidth: 820, minHeight: 520)
         }
         .defaultSize(width: 1040, height: 760)
-        .commands { CommandGroup(replacing: .help) { ReportButton() } }
+        .commands {
+            CommandGroup(replacing: .help) { ReportButton() }
+            CommandGroup(after: .appInfo) { UpdateButton(updates: delegate.updates) }
+        }
         Window("Report a problem", id: ReportView.id) { ReportView() }
             .windowResizability(.contentMinSize)
         // Stays when the window closes, so memory history keeps recording.
         MenuBarExtra {
-            MenuContent(monitor: delegate.monitor)
+            MenuContent(monitor: delegate.monitor, updates: delegate.updates)
         } label: {
             MenuBarCat(machine: delegate.monitor.machine)
         }
@@ -39,6 +42,7 @@ private struct MenuBarCat: View {
 
 private struct MenuContent: View {
     let monitor: Monitor
+    let updates: Updates
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
@@ -54,8 +58,20 @@ private struct MenuContent: View {
             NSApp.activate()
         }
         ReportButton()
+        UpdateButton(updates: updates)
         SettingsLink()
         Button("Quit Heavy") { NSApp.terminate(nil) }
+    }
+}
+
+private struct UpdateButton: View {
+    let updates: Updates
+
+    var body: some View {
+        Button(updates.available.map { "Update to Heavy \($0.version)…" } ?? "Check for updates…") {
+            Task { await updates.checkAndTell() }
+        }
+        .disabled(updates.checking)
     }
 }
 
@@ -87,6 +103,7 @@ enum QuitChoice: String, CaseIterable, Identifiable {
 
 private struct SettingsView: View {
     @AppStorage(QuitChoice.key) private var choice = QuitChoice.ask
+    @AppStorage(Updates.automaticKey) private var checks = true
 
     var body: some View {
         Form {
@@ -94,6 +111,7 @@ private struct SettingsView: View {
                 ForEach(QuitChoice.allCases) { Text($0.title).tag($0) }
             }
             .pickerStyle(.radioGroup)
+            Toggle("Check GitHub for updates once a day", isOn: $checks)
         }
         .padding(20)
         .fixedSize()
@@ -103,9 +121,11 @@ private struct SettingsView: View {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let monitor = Monitor()
+    let updates = Updates()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Task { await monitor.appOpened() }
+        Task { await updates.keepChecking() }
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

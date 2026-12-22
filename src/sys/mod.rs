@@ -6,8 +6,18 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::*;
 
-#[cfg(not(target_os = "macos"))]
-compile_error!("heavy only supports macOS so far; add a module like src/sys/macos.rs");
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::*;
+
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+pub use unix::*;
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+compile_error!("heavy supports macOS and Linux so far; add a module like src/sys/linux.rs");
 
 pub struct Memory {
     pub available_mb: f64,

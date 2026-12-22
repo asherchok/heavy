@@ -68,10 +68,27 @@ fn without_rules(text: &str) -> Res<(String, Option<usize>)> {
     Ok((format!("{}{}", &text[..from], &text[to..]), Some(from)))
 }
 
+/// Sessions on Linux needn't read about simulators.
+fn rules_for(mac: bool) -> String {
+    if mac {
+        return RULES.trim().to_string();
+    }
+    let (mut out, mut skip) = (vec![], false);
+    for line in RULES.trim().lines() {
+        if line.starts_with("- ") {
+            skip = line.starts_with("- iOS, iPadOS");
+        }
+        if !skip {
+            out.push(line);
+        }
+    }
+    out.join("\n").replace("this Mac", "this computer").replace("This Mac", "This computer")
+}
+
 fn with_rules(text: &str, total_mb: f64) -> Res<String> {
     let (rest, at) = without_rules(text)?;
     let (before, after) = rest.split_at(at.unwrap_or(rest.len()));
-    let rules = RULES.trim().replace("{GB}", &format!("{:.0}", total_mb / 1024.0));
+    let rules = rules_for(cfg!(target_os = "macos")).replace("{GB}", &format!("{:.0}", total_mb / 1024.0));
     let gap = if before.is_empty() || before.ends_with("\n\n") { "" } else if before.ends_with('\n') { "\n" } else { "\n\n" };
     let next = if after.is_empty() { "" } else { "\n" };
     Ok(format!("{before}{gap}{START}\n{rules}\n{END}\n{next}{after}"))
@@ -150,7 +167,9 @@ pub fn install(cfg: &Config) -> Res<i32> {
         let folder = p.program.parent().ok_or("no folder for the command")?;
         std::fs::create_dir_all(folder)?;
         let temp = folder.join(".heavy.new");
-        std::fs::copy(&me, &temp)?;
+        // Only the contents: copied whole, a download's quarantine mark would come along.
+        std::fs::write(&temp, std::fs::read(&me)?)?;
+        std::fs::set_permissions(&temp, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
         std::fs::rename(&temp, &p.program)?; // running jobs keep the old copy
     }
     if !claude {
