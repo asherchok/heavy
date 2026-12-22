@@ -1,0 +1,111 @@
+# Pushing a tag such as v1.2.0 tests everything, builds every platform and publishes the release.
+# Pull requests that touch this do the building only, to show that it works.
+name: Release
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths: [.github/workflows/release.yml, get.sh, app-macos/build_app.sh]
+permissions:
+  contents: read
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    if: github.ref_type == 'tag'
+    steps:
+      - uses: actions/checkout@v7
+      - name: The tag must match the version in Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "::error::Tag $GITHUB_REF_NAME, but Cargo.toml says $version"; exit 1; }
+  test:
+    needs: version
+    uses: ./.github/workflows/tests.yml
+  linux:
+    name: Build for Linux (${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - { arch: x86_64, os: ubuntu-24.04 }
+          - { arch: arm64, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build one that runs on any Linux
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq musl-tools
+          target=$(uname -m)-unknown-linux-musl
+          rustup target add "$target"
+          cargo build --release --locked --target "$target"
+          mkdir out && cp "target/$target/release/heavy" LICENSE README.md out/
+          out/heavy --version
+          tar -czf heavy-linux-${{ matrix.arch }}.tar.gz -C out .
+      - uses: actions/upload-artifact@v7
+        with: { name: 'linux-${{ matrix.arch }}', path: heavy-linux-*.tar.gz, if-no-files-found: error }
+  mac:
+    name: Build for Mac
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build for Apple and Intel processors
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
+          mkdir out && cp LICENSE README.md out/
+          lipo -create -output out/heavy target/{aarch64,x86_64}-apple-darwin/release/heavy
+          codesign --force --sign - out/heavy
+          out/heavy --version
+          ./app-macos/build_app.sh --arch arm64 --arch x86_64
+          mv app-macos/build/Heavy.app out/
+          lipo -archs out/heavy out/Heavy.app/Contents/MacOS/Heavy
+          codesign --verify --deep --strict out/Heavy.app
+          ditto -ck out heavy-macos.zip
+      - uses: actions/upload-artifact@v7
+        with: { name: mac, path: heavy-macos.zip, if-no-files-found: error }
+  installer:
+    name: Try the installer (${{ matrix.os }})
+    needs: [linux, mac]
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { path: files, merge-multiple: true }
+      - run: |
+          (cd files && shasum -a 256 heavy-* > SHA256SUMS)
+          mkdir -p ~/.claude
+          HEAVY_FROM="file://$PWD/files" sh get.sh
+          ~/.local/bin/heavy run --mem 1G -- echo works
+          grep -q 'resource manager' ~/.claude/CLAUDE.md
+          echo tampered >> files/heavy-macos.zip; for f in files/*.tar.gz; do echo tampered >> "$f"; done
+          if HEAVY_FROM="file://$PWD/files" sh get.sh; then echo "::error::It installed a changed file"; exit 1; fi
+  publish:
+    needs: [test, linux, mac, installer]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with: { path: files, merge-multiple: true }
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd files && sha256sum heavy-* > SHA256SUMS
+          cat > ../notes.md <<'N'
+          Install or update, on a Mac or Linux:
+
+          ```bash
+          curl -fsSL https://github.com/asherchok/heavy/releases/latest/download/get.sh | sh
+          ```
+          N
+          gh api "repos/$GH_REPO/contents/get.sh?ref=$GITHUB_REF_NAME" -H 'Accept: application/vnd.github.raw' > get.sh
+          gh release create "$GITHUB_REF_NAME" heavy-* get.sh SHA256SUMS --verify-tag --title "Heavy ${GITHUB_REF_NAME#v}" \
+            --notes-file ../notes.md --generate-notes

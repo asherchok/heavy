@@ -609,6 +609,10 @@ fn main() {
         Cmd::StaysOpen { id, user_said_so } => stays_open(&cfg, id, user_said_so),
         Cmd::Together { most } => together(&cfg, most),
         Cmd::Commands => rules::show(&cfg),
+        Cmd::Sim { .. } if !cfg!(target_os = "macos") && cfg.simctl.is_none() => {
+            say("Apple's simulators need a Mac with Xcode");
+            Ok(EX_USAGE)
+        }
         Cmd::Sim { cmd } => sims::run(&cfg, cmd),
         Cmd::Log { hours } => report::show_log(&cfg, hours),
         Cmd::Report { hours, around, note, print } => report::report(&cfg, report::Ask { hours, around, note, print }),

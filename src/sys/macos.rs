@@ -1,9 +1,10 @@
+use super::unix::Helper;
 use super::{Memory, Proc, Procs};
 use std::ffi::CString;
 use std::io;
-use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::{Command, Stdio};
+
+pub const NAME: &str = "macOS";
 
 fn sysctl(name: &str) -> io::Result<u64> {
     let cname = CString::new(name).unwrap();
@@ -55,37 +56,11 @@ fn available(total_mb: f64) -> io::Result<f64> {
     Ok((easy + total_mb / 8.0 - mb(v.compressor_page_count)).clamp(0.0, total_mb))
 }
 
-/// Commands that hand their work to a program outside the job, and that program's name.
-const HELPERS: [(&[&str], &[&str]); 3] = [
-    (&["ollama"], &["llama-server"]),
-    (&["docker", "docker-compose", "docker-buildx"], &["com.apple.Virtualization.VirtualMachine"]),
-    (&["utmctl"], &["QEMULauncher", "qemu-system-aarch64", "qemu-system-x86_64"]),
+pub const HELPERS: &[Helper] = &[
+    ("Ollama", &["ollama"], &["llama-server"]),
+    ("Docker", &["docker", "docker-compose", "docker-buildx"], &["com.apple.Virtualization.VirtualMachine"]),
+    ("a UTM virtual machine", &["utmctl"], &["QEMULauncher", "qemu-system-aarch64", "qemu-system-x86_64"]),
 ];
-
-fn base(command: &str) -> &str {
-    command.rsplit('/').next().unwrap_or(command)
-}
-
-/// What each kind of helper uses in all. A job is charged for the growth in those it called on.
-/// Resident size, since a model is mostly a file mapped into memory, which the footprint leaves out.
-pub fn helpers_mb(procs: &Procs) -> Vec<f64> {
-    HELPERS.iter().map(|(_, helpers)| procs.values().filter(|p| helpers.contains(&base(&p.command))).map(|p| p.rss_mb).sum()).collect()
-}
-
-/// Which helpers a command calls on, by position in `helpers_mb`.
-pub fn helper_of(command: &str) -> Option<usize> {
-    HELPERS.iter().position(|(clients, _)| clients.contains(&base(command)))
-}
-
-/// The helpers a job called on, in words, given which positions of `helpers_mb` it used.
-pub fn helper_names(called: &[bool]) -> String {
-    let names = HELPERS.iter().zip(called).filter(|(_, c)| **c).map(|((clients, _), _)| match clients[0] {
-        "ollama" => "Ollama",
-        "docker" => "Docker",
-        _ => "a UTM virtual machine",
-    });
-    names.collect::<Vec<_>>().join(" and ")
-}
 
 pub fn memory() -> io::Result<Memory> {
     let total_mb = sysctl("hw.memsize")? as f64 / 1048576.0;
@@ -174,61 +149,4 @@ pub fn simulators() -> io::Result<Vec<(i32, String)>> {
             Some((pid.parse().ok()?, udid.to_string()))
         })
         .collect())
-}
-
-pub fn app_name(command: &str) -> String {
-    let path = command.split(".app/").next().unwrap_or(command);
-    path.rsplit('/').next().unwrap_or(path).to_string()
-}
-
-pub fn stop(pid: i32, force: bool) {
-    unsafe { libc::kill(pid, if force { libc::SIGKILL } else { libc::SIGTERM }) };
-}
-
-pub fn parent_pid() -> i32 {
-    std::os::unix::process::parent_id() as i32
-}
-
-/// Make the child lead its own process group, so the whole job can be found and stopped.
-pub fn isolate(cmd: &mut Command) {
-    unsafe {
-        cmd.pre_exec(|| if libc::setsid() == -1 { Err(io::Error::last_os_error()) } else { Ok(()) });
-    }
-}
-
-/// Become the given command. Only returns if that fails.
-pub fn replace_self(cmd: &mut Command) -> io::Error {
-    cmd.exec()
-}
-
-pub fn exit_code(status: ExitStatus) -> i32 {
-    status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
-}
-
-static STOP: AtomicBool = AtomicBool::new(false);
-
-extern "C" fn on_signal(_: libc::c_int) {
-    STOP.store(true, Ordering::SeqCst);
-}
-
-/// From now on, requests to quit set a flag instead of ending the program.
-pub fn catch_stop_requests() {
-    let handler = on_signal as extern "C" fn(libc::c_int);
-    for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-        unsafe { libc::signal(sig, handler as libc::sighandler_t) };
-    }
-}
-
-pub fn stop_requested() -> bool {
-    STOP.load(Ordering::SeqCst)
-}
-
-pub fn private_dir(path: &std::path::Path) -> io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(path)
-}
-
-pub fn private_file(path: &std::path::Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
 }

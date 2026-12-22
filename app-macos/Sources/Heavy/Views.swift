@@ -25,10 +25,12 @@ enum Screen: String, CaseIterable, Identifiable {
 
 struct MainView: View {
     let monitor: Monitor
+    let updates: Updates
     @State private var screen: Screen
 
-    init(monitor: Monitor, screen: Screen = .overview) {
+    init(monitor: Monitor, updates: Updates, screen: Screen = .overview) {
         self.monitor = monitor
+        self.updates = updates
         _screen = State(initialValue: screen)
     }
 
@@ -38,7 +40,7 @@ struct MainView: View {
                 Label { Text(item.title) } icon: { Image(systemName: item.symbol) }.tag(item)
             }
             .navigationSplitViewColumnWidth(min: 170, ideal: 190)
-            .safeAreaInset(edge: .bottom) { SidebarFooter(monitor: monitor) }
+            .safeAreaInset(edge: .bottom) { SidebarFooter(monitor: monitor, updates: updates) }
         } detail: {
             Group {
                 if let problem = monitor.problem {
@@ -69,6 +71,7 @@ struct MainView: View {
 
 private struct SidebarFooter: View {
     let monitor: Monitor
+    let updates: Updates
 
     var body: some View {
         VStack(spacing: 6) {
@@ -80,9 +83,12 @@ private struct SidebarFooter: View {
             }
             Text("Heavy \(AppVersion.number)").font(.caption.weight(.medium))
             Text("Build \(AppVersion.build)").font(.caption2).foregroundStyle(.secondary)
+            if let release = updates.available {
+                Link("Heavy \(release.version) is available", destination: release.htmlUrl).font(.caption.weight(.medium))
+            }
             ReportButton().buttonStyle(.link).font(.caption)
             if let commandVersion = monitor.commandVersion, commandVersion != AppVersion.number {
-                Label("The heavy command is \(commandVersion). Run install.sh.", systemImage: "exclamationmark.triangle.fill")
+                Label("The heavy command is \(commandVersion). Install Heavy again so they match.", systemImage: "exclamationmark.triangle.fill")
                     .font(.caption2)
             }
         }

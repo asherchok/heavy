@@ -100,6 +100,7 @@ impl Config {
         if let Some(path) = &self.fake_memory {
             let text = std::fs::read_to_string(path)?;
             let (avail, level) = text.trim().split_once(' ').ok_or("bad HEAVY_FAKE_AVAIL file")?;
+            m.total_mb = 36.0 * 1024.0; // so tests don't depend on the computer they run on
             m.available_mb = avail.parse::<f64>()? * 1024.0;
             m.pressure = level.parse()?;
         }

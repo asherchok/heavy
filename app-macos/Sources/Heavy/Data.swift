@@ -78,7 +78,7 @@ enum HeavyError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .notInstalled: "The heavy command isn't installed. Run install.sh in the heavy folder."
+        case .notInstalled: "The heavy command isn't installed. Get it from github.com/asherchok/heavy."
         case .failed(let why): why
         }
     }

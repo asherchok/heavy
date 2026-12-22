@@ -150,7 +150,7 @@ fn shortage(cfg: &Config, t: &Tx, j: &Job) -> Res<Option<String>> {
         )));
     }
     Ok((m.pressure >= 2).then(|| {
-        format!("macOS reports memory pressure ({})", if m.pressure >= 4 { "critical" } else { "warning" })
+        format!("{} reports memory pressure ({})", sys::NAME, if m.pressure >= 4 { "critical" } else { "warning" })
     }))
 }
 
@@ -403,7 +403,7 @@ fn execute(cfg: &Config, s: &mut Store, j: &Job) -> Res<i32> {
         Err(e) => {
             s.locked(|t| {
                 t.finish(id, "failed", &e.to_string())?;
-                t.log_job(cfg, j, "could not start", if e.kind() == std::io::ErrorKind::NotFound { "no such program" } else { "macOS refused to run it" })?;
+                t.log_job(cfg, j, "could not start", if e.kind() == std::io::ErrorKind::NotFound { "no such program" } else { "the system refused to run it" })?;
                 t.update("code=127", [id])
             })?;
             say(&format!("#{id} could not start: {e}"));
