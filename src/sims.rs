@@ -2,8 +2,8 @@
 //!
 //! Heavy only ever closes simulators it opened for an agent. Ones the user opened have no row here
 //! and are never touched. While it has any open, a small helper (`heavy sim tidy`) closes unused ones.
-use crate::config::{Config, MARGIN_MB};
-use crate::jobs::{footprint, likely, missing, overdue, sleep, EX_CANCELLED, EX_DEADLOCK, EX_DECISION};
+use crate::config::Config;
+use crate::jobs::{footprint, missing, overdue, sleep, EX_CANCELLED, EX_DEADLOCK, EX_DECISION};
 use crate::snapshot::{agent_of, session_names};
 use crate::store::{now, Store, Tx};
 use crate::sys::{self, Procs};
@@ -296,13 +296,12 @@ fn release(t: &Tx, c: &Claim, since: f64) -> Res<()> {
     Ok(())
 }
 
-/// Memory still promised to running jobs and to simulators that are warming up. `careful` allows
-/// for jobs that turn out bigger than their estimate.
-pub fn promised(t: &Tx, careful: bool) -> Res<f64> {
+/// Memory still promised to running jobs and to simulators that are warming up.
+pub fn promised(t: &Tx) -> Res<f64> {
     setup(t)?;
     let jobs: f64 = t.jobs("WHERE state='running' OR (state='serving' AND started>?)", [now() - WARM_UP])?.iter()
-        .map(|j| Ok((if careful { likely(t, j)? } else { j.mem } - footprint(&j.known())).max(0.0)))
-        .sum::<Res<f64>>()?;
+        .map(|j| (j.mem - footprint(&j.known())).max(0.0))
+        .sum();
     // One that was put aside again has stopped growing.
     let sims: f64 = claims(t)?.iter().filter(|c| c.opened && matches!(c.state.as_str(), "booting" | "in_use") && now() - c.booted_at < WARM_UP).map(|c| sim_mb(&c.name)).sum();
     Ok(jobs + sims)
@@ -313,11 +312,11 @@ fn no_room(cfg: &Config, t: &Tx, device: &str) -> Res<Option<String>> {
     if cfg.is_off() {
         return Ok(None);
     }
-    let (m, promised) = (cfg.memory()?, promised(t, false)?);
-    if m.available_mb - promised < sim_mb(device) + MARGIN_MB {
+    let (m, promised) = (cfg.memory()?, promised(t)?);
+    if m.available_mb - promised < sim_mb(device) + cfg.reserve_mb() {
         let also = if promised > 0.0 { format!(", {} of it already promised", gb(promised)) } else { String::new() };
         return Ok(Some(format!("opening another needs {} plus a {} margin, and {} is available{also}",
-                               gb(sim_mb(device)), gb(MARGIN_MB), gb(m.available_mb))));
+                               gb(sim_mb(device)), gb(cfg.reserve_mb()), gb(m.available_mb))));
     }
     Ok((m.pressure >= 2).then(|| format!("{} reports memory pressure", sys::NAME)))
 }

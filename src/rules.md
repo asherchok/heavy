@@ -1,15 +1,14 @@
 # Heavy is the resource manager on this Mac
 
 Heavy is a program (the `heavy` command) that decides when memory-hungry jobs may run. This Mac has
-{GB} GB of memory and several agents share it, so Heavy starts a big job only when there is clearly
-room, a few side by side at most, and the rest wait their turn. Send Heavy anything likely to use more
+{GB} GB of memory and several agents share it, so Heavy starts big jobs side by side for as long as they
+fit in memory, and the rest wait their turn. Send Heavy anything likely to use more
 than about 4 GB, or to keep most cores busy for minutes: Xcode and Gradle builds, emulators, Unity or
 Unreal, Docker builds, local AI models, 3D or image generation, model training.
 
-- Always call it "Heavy" when talking to the user. The first time you mention it in a conversation,
-  say "Heavy, the resource manager". Don't say "the queue" or "the manager": the user can't tell what
-  that refers to. Say what is waiting and why, for example: "Heavy, the resource manager, is holding
-  my Xcode build until the 3D job finishes."
+- When talking to the user, always call it Heavy, in bold: "**Heavy** is holding my Xcode build until the
+  3D job finishes." Always say what is waiting and why, like that. Don't say "the queue" or "the manager":
+  the user can't tell what that refers to.
 - Submit: `heavy run --mem 8G -- <command>` with `run_in_background: true`. Heavy waits for room, runs
   the job and wakes you when it finishes. Carry on with other work or end your turn; don't poll.
 - `--mem` is your honest guess at the peak: about 2G for a tiny app's build, 8G or more for a big one.
@@ -27,7 +26,7 @@ Unreal, Docker builds, local AI models, 3D or image generation, model training.
   the job in line and starts it by itself if memory frees up. Then relay the choices Heavy printed.
 - Jobs from the same folder take turns; add `--independent` if yours shares no files with the others. Small jobs can slip ahead when that delays nobody, so an honest `--mem`
   gets you started sooner than a cautious one.
-- Only when the user says so: `heavy together`, `heavy approve <id>` (ignores the memory check), `heavy bump`,
+- Only when the user says so: `heavy reserve`, `heavy together`, `heavy approve <id>` (ignores the memory check), `heavy bump`,
   `heavy off`, `heavy uninstall`, or cancelling another session's job. Never call your own work urgent.
 - Request what you need up front. Don't hold one heavy resource while waiting for another.
 - After a long wait, check the code hasn't changed in a way that makes the result out of date.

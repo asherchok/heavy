@@ -157,6 +157,14 @@ class Update(Base):
 
 
 class Crashes(Base):
+    @unittest.skipUnless(sys.platform == "darwin", "Linux counts start times from when it booted")
+    def test_jobs_survive_a_change_of_time_zone(self):
+        w = self.start("run", "--", "sleep", "3")
+        self.state(1, "running")
+        utc = subprocess.check_output(["ps", "-o", "lstart=", "-p", str(w.pid)], text=True,
+                                      env={"TZ": "UTC0", "LC_ALL": "C", "PATH": "/bin:/usr/bin"})
+        self.assertEqual(self.job(1)["owner_start"].split(), utc.split())
+
     def test_exit_code_and_output_pass_through(self):
         code, out, _ = self.cli("run", "--", "bash", "-c", "echo hello; exit 7")
         self.assertEqual((code, out), (7, "hello\n"))
@@ -212,8 +220,7 @@ class Leftovers(Base):
 
 
 class Together(Base):
-    # The other tests load the processor, so only BusyProcessor checks that rule.
-    knobs = {"HEAVY_STAGGER": "0.5", "HEAVY_PARK": "60", "HEAVY_TOGETHER_CPU": "1000"}
+    knobs = {"HEAVY_PARK": "60"}
 
     def setUp(self):
         super().setUp()
@@ -274,19 +281,37 @@ class Together(Base):
         self.cli("cancel", "1", "--user-said-so")
         self.state(4, "running")
 
-    def test_takes_turns_unless_memory_clearly_allows(self):
-        # 9 + 9 GB and 4 to spare fits in 24, but not if both first-time estimates turn out 50% too low.
-        self.memory(24)
-        self.begin("a", "9G", secs="3")
+    def test_without_a_limit_only_memory_decides(self):
+        self.env["HEAVY_TOGETHER"] = "0"
+        self.memory(25)
+        for i in range(1, 6):
+            self.begin("j%d" % i, "4G")
+            self.state(i, "running")  # new to Heavy, and no turns taken: they fit
+        self.begin("j6", "4G")  # 24 GB, which leaves 1 of the 3 that stay free
+        self.stays_waiting(6, "not enough memory")
+        self.begin("j7", "2G")
+        self.state(7, "running")  # fills the gap, since #6 fits as soon as the others end
+
+    def test_memory_can_be_filled_down_to_the_reserve(self):
+        self.memory(21)
+        self.begin("a", "9G")
         self.state(1, "running")
-        self.begin("b", "9G", secs="0.1")
-        self.stays_waiting(2, "not clearly enough memory")
-        self.state(2, "done")  # then takes its turn
-        self.begin("a", "9G", secs="3")
-        self.state(3, "running")
-        self.begin("b", "9G", secs="0.1")
-        self.state(4, "done")  # both have run before, so their figures are trusted
-        self.assertEqual(self.job(3)["state"], "running")
+        self.begin("b", "9G")
+        self.state(2, "running")  # exactly 3 GB left
+
+    def test_the_user_can_change_the_reserve(self):
+        self.memory(21)
+        self.assertIn("3.0 GB stays free", "".join(self.cli("reserve")[1:]))
+        self.assertEqual(self.cli("reserve", "6G")[0], 0)
+        self.begin("a", "9G")
+        self.state(1, "running")
+        self.begin("b", "9G")
+        self.stays_waiting(2, "6.0 GB stays free")
+        self.assertEqual(self.cli("reserve", "3")[0], 0)
+        self.state(2, "running")  # one that was already waiting notices
+        for wrong in ("0", "0.5G", "30G", "lots"):
+            self.assertEqual(self.cli("reserve", wrong)[0], 2)
+        self.assertEqual(self.status()["reserve_mb"], 3072)
 
     def test_nothing_joins_a_job_that_outgrows_its_estimate(self):
         self.env["HEAVY_CALM"] = "4"
@@ -299,18 +324,6 @@ class Together(Base):
         self.stays_waiting(2, "still growing")
         self.state(2, "running")  # once it has settled
         self.assertEqual(self.job(1)["state"], "running")
-
-    def test_a_known_command_need_not_be_watched(self):
-        self.env["HEAVY_STAGGER"] = "30"
-        self.memory(30)
-        self.begin("a", "1G", secs="4")
-        self.state(1, "done")
-        self.begin("a", "1G", secs="4")
-        self.state(2, "running")
-        self.begin("b", "1G")
-        self.state(3, "running")  # at once: what #2 needs is known
-        self.begin("c", "1G")
-        self.stays_waiting(4, "show what it needs")  # b is new here
 
     def test_same_folder_takes_turns(self):
         self.begin("a", "1G")
@@ -335,26 +348,6 @@ class Together(Base):
         self.state(1, "running")
         self.begin("b", "1G")
         self.stays_waiting(2, "one job at a time")
-
-
-class BusyProcessor(Together):
-    knobs = {"HEAVY_STAGGER": "0.5", "HEAVY_PARK": "60"}
-
-    def test_busy_processor_takes_turns(self):
-        # Uses no memory, and stops by itself after 30 seconds whatever happens.
-        burn = "for i in {1..%d}; do (while [ $SECONDS -lt 30 ]; do :; done) & done; wait" % os.cpu_count()
-        self.start("run", "--mem", "1G", "--", "bash", "-c", burn, session="hot")
-        self.state(1, "running")
-        self.begin("b", "1G")
-        self.state(2, "running")  # two may share it
-        load = lambda: sum(map(float, subprocess.run(["ps", "-A", "-o", "%cpu="], stdout=subprocess.PIPE, universal_newlines=True).stdout.split()))
-        self.until(lambda: load() > 75 * os.cpu_count(), "the load to show", 20)
-        self.begin("c", "1G")
-        self.stays_waiting(3, "processor is busy")
-
-
-for _name in [n for n in dir(Together) if n.startswith("test_")]:
-    setattr(BusyProcessor, _name, None)
 
 
 class Off(Base):
@@ -425,7 +418,7 @@ class Install(Base):
         self.assertEqual(self.cli("install")[0], 0)
         rules, settings = self.read("CLAUDE.md"), self.read("settings.json")
         self.assertTrue(rules.startswith(self.RULES))
-        self.assertIn("Always call it \"Heavy\"", rules)
+        self.assertIn("always call it Heavy, in bold", rules)
         self.assertNotIn("{GB}", rules)
         self.assertEqual("heavy sim get" in rules, sys.platform == "darwin")
         self.assertEqual("this Mac" in rules, sys.platform == "darwin")
@@ -784,26 +777,36 @@ class Passing(Base):
 
 
 class Overdue(Base):
-    knobs = {"HEAVY_STAGGER": "0", "HEAVY_SETTLE": "1", "HEAVY_PARK": "60", "HEAVY_HOLD": "5"}
+    knobs = {"HEAVY_SETTLE": "1", "HEAVY_PARK": "60", "HEAVY_HOLD": "5"}
 
     def setUp(self):
         super().setUp()
         self.env["HEAVY_TOGETHER"] = "3"
-        self.env["HEAVY_TOGETHER_CPU"] = "1000"
 
-    def test_a_stream_of_small_jobs_stops_for_a_big_one(self):
-        self.memory(14)
-        self.start("run", "--mem", "1G", "--independent", "--", *self.work("a", 8.5), session="a")
+    def line_up(self, a, b):
+        """A big job that waits for a, and b, which slipped past it. Another 1 GB would then delay the big one."""
+        self.memory(13.5)
+        self.start("run", "--mem", "2G", "--independent", "--", *self.work("a", a), session="a")
         self.state(1, "running")
         self.start("run", "--mem", "9G", "--independent", "--", *self.work("big", 0.1), session="big")
         self.state(2, "queued")
-        self.start("run", "--mem", "1G", "--independent", "--", *self.work("b", 8.5), session="b")
+        self.start("run", "--mem", "1G", "--independent", "--", *self.work("b", b), session="b")
         self.state(3, "running")  # it slips ahead at first
-        time.sleep(5.5)
-        self.start("run", "--mem", "0.2G", "--independent", "--", *self.work("c", 0.1), session="c")
+
+    def test_a_stream_of_small_jobs_stops_for_a_big_one(self):
+        self.env["HEAVY_HOLD"] = "8"  # c is held back from 8 to 16 seconds: room for a busy computer to be late
+        self.line_up(12, 14)
+        time.sleep(8.5)
+        self.start("run", "--mem", "1G", "--independent", "--", *self.work("c", 0.1), session="c")
         self.until(lambda: "#2 has waited long" in (self.job(4) or {}).get("note", ""), "c held back")
         self.until(lambda: "+big" in self.lines(), "the big job")
         self.assertNotIn("+c", self.lines()[:self.lines().index("+big")])
+
+    def test_one_that_delays_nobody_passes_even_then(self):
+        self.line_up(25, 25)
+        time.sleep(5.5)
+        self.assertEqual(self.cli("run", "--mem", "0.2G", "--independent", "--", *self.work("c", 0.1), session="c")[0], 0)
+        self.assertNotIn("+big", self.lines())
 
     def test_one_that_cannot_fit_holds_nobody_up(self):
         self.memory(13)
@@ -813,14 +816,10 @@ class Overdue(Base):
         self.assertEqual(self.cli("run", "--mem", "1G", "--independent", "--", *self.work("c", 0.1), session="c")[0], 0)
 
     def test_it_ends_after_a_while(self):
-        self.memory(13)
-        self.start("run", "--mem", "1G", "--independent", "--", *self.work("a", 25), session="a")
-        self.state(1, "running")
-        self.start("run", "--mem", "9G", "--independent", "--", *self.work("big", 0.1), session="big")
-        self.state(2, "queued")
+        self.line_up(25, 25)
         time.sleep(5.5)
-        self.start("run", "--mem", "0.2G", "--independent", "--", *self.work("c", 0.1), session="c")
-        self.until(lambda: "#2 has waited long" in (self.job(3) or {}).get("note", ""), "c held back")
+        self.start("run", "--mem", "1G", "--independent", "--", *self.work("c", 0.1), session="c")
+        self.until(lambda: "#2 has waited long" in (self.job(4) or {}).get("note", ""), "c held back")
         self.until(lambda: "+c" in self.lines(), "c getting its turn", 10)
         self.assertNotIn("+big", self.lines())
 

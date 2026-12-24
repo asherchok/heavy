@@ -121,6 +121,19 @@ struct SettingsView: View {
                 Text("Restart open sessions after a change. An agent that is off can start big jobs without waiting for memory.")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            if let reserve = monitor.reserveGb {
+                let total = Int((monitor.machine.totalMb / 1024).rounded())
+                Section {
+                    Stepper("Keep \(reserve) GB free", value: Binding(get: { reserve }, set: { gb in Task { await monitor.keepFree(gb) } }),
+                            in: 1...max(1, total / 2, reserve))
+                        .disabled(monitor.isMissing)
+                } header: {
+                    Text("Memory")
+                } footer: {
+                    Text("Jobs run side by side until \(total - reserve) of \(total) GB is in use. The rest wait. A smaller number fits more jobs but leaves less for your own apps.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
             Section {
                 Picker("When I quit the app", selection: $choice) {
                     ForEach(QuitChoice.allCases) { Text($0.title).tag($0) }

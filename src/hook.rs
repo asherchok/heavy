@@ -175,7 +175,7 @@ fn sim_problem(seg: &[String]) -> Option<String> {
     if prog == "open" {
         let sim = seg.iter().any(|a| a == "Simulator" || a.ends_with("/Simulator.app") || a == "com.apple.iphonesimulator");
         return (sim && !seg.iter().any(|a| a == "-CurrentDeviceUDID")).then(|| format!(
-            "Heavy, the resource manager, stopped this: it opens a window on the user's screen and may start an extra \
+            "Heavy stopped this: it opens a window on the user's screen and may start an extra \
              simulator. You don't need the window to build, test or take screenshots: {GET_SIM}. If the user asked to \
              see it: open -a Simulator --args -CurrentDeviceUDID <udid>."));
     }
@@ -189,9 +189,9 @@ fn sim_problem(seg: &[String]) -> Option<String> {
     }
     let rest: Vec<&str> = words.collect();
     match *rest.first()? {
-        "boot" => Some(format!("Heavy, the resource manager, shares simulators between sessions, so don't boot one \
+        "boot" => Some(format!("Heavy shares simulators between sessions, so don't boot one \
                                 yourself. Instead {GET_SIM}.")),
-        "shutdown" => Some("Another session may be using that simulator. Tell Heavy, the resource manager, instead: \
+        "shutdown" => Some("Another session may be using that simulator. Tell Heavy instead: \
                             `heavy sim done <udid>` when you are finished, with --back 20m if you will return, or \
                             --close to close it now.".into()),
         "erase" | "delete" if rest.contains(&"all") => Some("This wipes every simulator on this computer, including \
@@ -201,7 +201,7 @@ fn sim_problem(seg: &[String]) -> Option<String> {
 }
 
 fn not_yours(c: &sims::Claim) -> String {
-    format!("Heavy, the resource manager, has given {} to another session, so don't touch it. Get your own: {GET_SIM}. \
+    format!("Heavy has given {} to another session, so don't touch it. Get your own: {GET_SIM}. \
              `heavy sim list` shows who has what.", c.name)
 }
 
@@ -240,7 +240,7 @@ fn sim_tool(cfg: &Config, input: &serde_json::Value, session: &str) -> Option<St
     }
     // One the user opened is fine when named.
     let open = device.is_some_and(|d| sims::devices(cfg).is_ok_and(|l| l.iter().any(|x| x.booted && (x.udid.eq_ignore_ascii_case(d) || x.name == d))));
-    (!open).then(|| format!("Heavy, the resource manager, shares simulators between sessions. First {GET_SIM}. Then \
+    (!open).then(|| format!("Heavy shares simulators between sessions. First {GET_SIM}. Then \
                              call this again with that UDID as `device`."))
 }
 
@@ -306,11 +306,11 @@ fn check(cfg: &Config, agent: Agent, command: &str, background: bool, depth: usi
                 if seg.iter().any(|a| a == "--wait") && !background {
                     return block(prog, "waiting for a simulator must run in the background",
                         format!("Waiting for a simulator can take a long time. Run it again{how}; \
-                         Heavy, the resource manager, wakes you when it's yours."));
+                         Heavy wakes you when it's yours."));
                 }
             } else if ["run", "resume", "wait"].contains(&sub) && !background && !help {
                 return block(prog, "Heavy jobs must run in the background", format!(
-                    "Heavy, the resource manager, may keep `heavy {sub}` waiting a long time. Run it again{how}; \
+                    "Heavy may keep `heavy {sub}` waiting a long time. Run it again{how}; \
                      you will be woken when it finishes, so don't poll."
                 ));
             }
@@ -324,7 +324,7 @@ fn check(cfg: &Config, agent: Agent, command: &str, background: bool, depth: usi
                  CPU, and Heavy decides when there is room for it. Submit it to Heavy as: heavy run --mem <peak estimate, e.g. 8G> -- <command>{}. Add --exclusive for performance tests. For compound commands \
                  use: heavy run -- bash -c '...'. `heavy status` shows what Heavy is running \
                  and who is waiting. Don't work around this; ask the user if Heavy is a problem. When you \
-                 mention it, say \"Heavy, the resource manager\", not \"the queue\".",
+                 mention it, call it \"**Heavy**\", not \"the queue\".",
                 match agent.background() {
                     Background::Setting(_) => format!(",{how}"),
                     Background::Unknown => ". It may wait a long time for room, so add --background after `heavy run`, and run it \

@@ -107,6 +107,7 @@ pub fn processes() -> io::Result<Procs> {
         .args(["-axo", "pid=,ppid=,pgid=,lstart=,%cpu=,stat=,rss=,comm="])
         .env_clear()
         .env("LC_ALL", "C")
+        .env("TZ", "UTC0") // start times identify jobs, so they mustn't change when the Mac changes time zone
         .stdin(Stdio::null())
         .output()?;
     if !out.status.success() {

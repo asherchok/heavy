@@ -101,7 +101,7 @@ impl Agent {
                 "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": why}}),
             Agent::Copilot => serde_json::json!({"permissionDecision": "deny", "permissionDecisionReason": why}),
             Agent::Cursor => serde_json::json!({"permission": "deny", "agent_message": why,
-                "user_message": "Heavy, the resource manager, asked the agent to submit this job to it first."}),
+                "user_message": "Heavy asked the agent to submit this job to it first."}),
             Agent::Gemini | Agent::Antigravity | Agent::OpenCode => serde_json::json!({"decision": "deny", "reason": why}),
         }
     }

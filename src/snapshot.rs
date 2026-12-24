@@ -309,7 +309,7 @@ pub fn snapshot(cfg: &Config, record: bool) -> Res<String> {
     }
     let jobs = |list: &[Job]| list.iter().map(job_json).collect::<Vec<_>>();
     Ok(json!({"version": env!("CARGO_PKG_VERSION"), "time": time, "available_mb": m.available_mb, "total_mb": m.total_mb, "pressure": m.pressure,
-              "swap_mb": swap, "enabled": !cfg.is_off(), "groups": v.groups, "simulators": sims,
+              "swap_mb": swap, "reserve_mb": cfg.reserve_mb(), "enabled": !cfg.is_off(), "groups": v.groups, "simulators": sims,
               "active": jobs(&active), "recent": jobs(&recent)}).to_string())
 }
 

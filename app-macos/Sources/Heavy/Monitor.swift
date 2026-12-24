@@ -35,6 +35,8 @@ final class Monitor {
     private(set) var aiMb = 0.0
     private(set) var history: History?
     private(set) var agents: [CodingAgent] = []
+    /// Memory that jobs must leave free. Missing while an older `heavy` command is installed.
+    private(set) var reserveGb: Int?
     private(set) var problem: String?
     private(set) var isMissing = false
     private(set) var commandVersion: String?
@@ -110,6 +112,11 @@ final class Monitor {
         await readAgents()
     }
 
+    func keepFree(_ gb: Int) async {
+        reserveGb = gb
+        await act(["reserve", "\(gb)G"])
+    }
+
     private func act(_ arguments: [String]) async {
         notice = nil
         do { try await HeavyCommand.run(arguments) } catch { notice = error.localizedDescription }
@@ -121,6 +128,7 @@ final class Monitor {
             let s = try await HeavyCommand.read(Snapshot.self, ["snapshot", "--record"])
             machine = Machine(availableMb: s.availableMb, totalMb: s.totalMb, swapMb: s.swapMb,
                               pressure: s.pressure, isOn: s.enabled)
+            reserveGb = s.reserveMb.map { Int(($0 / 1024).rounded()) }
             sessions = s.groups.filter { $0.kind == .session }
             aiApps = s.groups.filter { $0.kind == .aiApp }
             let windowed = Set(NSWorkspace.shared.runningApplications

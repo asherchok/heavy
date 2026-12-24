@@ -9,6 +9,7 @@ struct Snapshot: Decodable, Equatable, Sendable {
     var active: [Job]
     var recent: [Job]
     var simulators: [Simulator]?
+    var reserveMb: Double?
 }
 
 struct Simulator: Decodable, Equatable, Identifiable, Sendable {

@@ -77,6 +77,18 @@ final class ButtonTests {
         #expect(monitor.active.filter(\.isWaiting).map(\.name) == ["second"])
     }
 
+    @Test func changingTheReserveLetsAWaitingJobStart() async throws {
+        try memory(15)
+        let monitor = Monitor()
+        _ = try submit("13G", "60", session: "held")  // 13 and the usual 3 is more than 15
+        _ = try await job(monitor, "held", "queued")
+        #expect(monitor.reserveGb == 3)
+        await monitor.keepFree(2)
+        #expect(monitor.notice == nil)
+        #expect(monitor.reserveGb == 2)
+        _ = try await job(monitor, "held", "running")
+    }
+
     @Test func switchAndQuitAndReopen() async throws {
         let monitor = Monitor()
         let waiting = try submit("13G", "0.1", session: "held")

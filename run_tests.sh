@@ -9,8 +9,5 @@ for n in $names; do
   if [ -e "$out/$n.ok" ]; then echo "PASS $n: $(grep '^Ran' "$out/$n")"
   else fail=1; echo "FAIL $n"; cat "$out/$n"; fi
 done
-# This one keeps every core busy for a few seconds, so it runs alone.
-if /usr/bin/python3 -B test_heavy.py BusyProcessor >"$out/busy" 2>&1; then echo "PASS BusyProcessor: $(grep '^Ran' "$out/busy")"
-else fail=1; echo "FAIL BusyProcessor"; cat "$out/busy"; fi
 rm -r "$out"
 exit $fail

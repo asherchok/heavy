@@ -16,7 +16,7 @@ mod sys;
 
 pub use agents::session_id;
 use clap::{Parser, Subcommand};
-use config::{Config, DEFAULT_MB, MARGIN_MB};
+use config::{Config, DEFAULT_MB};
 use jobs::{drive, stop_family, EX_CANCELLED, EX_DEADLOCK, EX_DECISION};
 use rusqlite::params;
 use std::io::Write;
@@ -136,7 +136,9 @@ enum Cmd {
         #[arg(long)]
         user_said_so: bool,
     },
-    /// Show or set how many jobs may run side by side when they clearly fit (1 = one at a time; user's call only)
+    /// Show or set how much memory jobs must leave free, such as 3G (user's call only)
+    Reserve { size: Option<String> },
+    /// Show or set the most jobs at once (0 = as many as fit in memory, the default; user's call only)
     Together { most: Option<usize> },
     /// Show which commands Heavy looks out for, and where to add your own
     Commands,
@@ -311,8 +313,8 @@ fn run(cfg: &Config, r: Request) -> Res<i32> {
             None if past > 0.0 => (past * 1.1).max(512.0),
             None => DEFAULT_MB,
         };
-        if mem + MARGIN_MB > total {
-            say(&format!("refused: {} plus a {} margin can never fit in this computer's {}", gb(mem), gb(MARGIN_MB), gb(total)));
+        if mem + cfg.reserve_mb() > total {
+            say(&format!("refused: {} plus a {} margin can never fit in this computer's {}", gb(mem), gb(cfg.reserve_mb()), gb(total)));
             t.log(cfg, &session, None, "refused", &label, &format!("{} can never fit in this computer", gb(mem)))?;
             return Ok(Err(EX_USAGE));
         }
@@ -563,17 +565,39 @@ fn stays_open(cfg: &Config, id: i64, user_said_so: bool) -> Res<i32> {
 }
 
 fn together(cfg: &Config, most: Option<usize>) -> Res<i32> {
-    let n = most.unwrap_or(cfg.together);
-    if !(1..=8).contains(&n) {
-        say("choose a number from 1 to 8");
-        return Ok(EX_USAGE);
-    }
-    if most.is_some() {
+    if let Some(n) = most {
         sys::private_dir(&cfg.home)?;
         std::fs::write(cfg.home.join("together"), n.to_string())?;
-        report::note(cfg, &session_id(), "setting", "", &format!("At most {n} jobs at once from here on"));
+        report::note(cfg, &session_id(), "setting", "", &if n == 0 { "No limit on the number of jobs from here on".into() } else { format!("At most {n} jobs at once from here on") });
     }
-    say(&if n == 1 { "one job at a time".into() } else { format!("up to {n} jobs at once, when they clearly fit") });
+    say(&match most.or(cfg.together) {
+        None | Some(0) => "as many jobs at once as fit in memory".into(),
+        Some(1) => "one job at a time".into(),
+        Some(n) => format!("up to {n} jobs at once, when they fit in memory"),
+    });
+    Ok(0)
+}
+
+fn reserve(cfg: &Config, size: Option<&str>) -> Res<i32> {
+    let total = cfg.memory()?.total_mb;
+    if let Some(size) = size {
+        let mb = match parse_mem(size) {
+            Ok(mb) if mb >= 1024.0 && mb <= total / 2.0 => mb,
+            Ok(_) => {
+                say(&format!("choose from 1 GB to {}, half of this computer's memory", gb(total / 2.0)));
+                return Ok(EX_USAGE);
+            }
+            Err(e) => {
+                say(&e);
+                return Ok(EX_USAGE);
+            }
+        };
+        sys::private_dir(&cfg.home)?;
+        std::fs::write(cfg.home.join("reserve"), mb.to_string())?;
+        report::note(cfg, &session_id(), "setting", "", &format!("{} stays free from here on", gb(mb)));
+    }
+    let keep = cfg.reserve_mb();
+    say(&format!("{} stays free, so memory use can reach {} of {} before a job has to wait", gb(keep), gb(total - keep), gb(total)));
     Ok(0)
 }
 
@@ -617,10 +641,10 @@ fn status(cfg: &Config, json: bool) -> Res<i32> {
     let mut out = String::new();
     if json {
         out = serde_json::json!({"available_mb": m.available_mb, "total_mb": m.total_mb, "pressure": m.pressure,
-                                 "enabled": enabled, "active": active, "recent": recent}).to_string() + "\n";
+                                 "reserve_mb": cfg.reserve_mb(), "enabled": enabled, "active": active, "recent": recent}).to_string() + "\n";
     } else {
         let level = match m.pressure { 1 => "normal", 2 => "warning", 4 => "critical", _ => "unknown" };
-        out += &format!("Memory: {} of {} available, pressure {level}{}\n", gb(m.available_mb), gb(m.total_mb),
+        out += &format!("Memory: {} of {} available, {} stays free, pressure {level}{}\n", gb(m.available_mb), gb(m.total_mb), gb(cfg.reserve_mb()),
                         if enabled { "" } else { "   (Heavy is OFF)" });
         out += if active.is_empty() { "Active: nothing running or waiting\n" } else { "Active:\n" };
         for j in &active {
@@ -681,7 +705,7 @@ fn tell_off(cfg: &Config) {
     if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(cfg.off_flag()) {
         let _ = writeln!(f, "{session}");
     }
-    say("Heavy, the resource manager, is turned off, so this starts right away with no memory check. Tell the user \
+    say("Heavy is turned off, so this starts right away with no memory check. Tell the user \
          that once, in one short line, and don't ask them to turn it on.");
 }
 
@@ -707,6 +731,7 @@ fn main() {
         Cmd::Approve { id } => approve(&cfg, id),
         Cmd::Bump { id } => bump(&cfg, id),
         Cmd::StaysOpen { id, user_said_so } => stays_open(&cfg, id, user_said_so),
+        Cmd::Reserve { size } => reserve(&cfg, size.as_deref()),
         Cmd::Together { most } => together(&cfg, most),
         Cmd::Commands => rules::show(&cfg),
         Cmd::Sim { .. } if !cfg!(target_os = "macos") && cfg.simctl.is_none() => {
@@ -752,7 +777,7 @@ fn main() {
             say("If your commands run in a sandbox, ask to run `heavy` outside it: it has to see the whole computer and \
                  write to its own folder.");
         }
-        say(&format!("Heavy, the resource manager, is unavailable ({e}). Light work can continue; hold heavy work and tell the user."));
+        say(&format!("Heavy is unavailable ({e}). Light work can continue; hold heavy work and tell the user."));
         EX_MANAGER
     });
     std::process::exit(code);

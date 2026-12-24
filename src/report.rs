@@ -237,9 +237,9 @@ fn compose(cfg: &Config, t: &Tx, from: f64, to: f64, note: Option<&str>, samples
     let mut labels = Labels { private: true, names: HashMap::new(), jobs: HashMap::new(), sessions: vec![], programs: vec![] };
     let m = cfg.memory()?;
     let mut out = format!(
-        "# Heavy problem report\n\n## What went wrong\n\n{}\n\n## Setup\n\n- Heavy {}, {}, at most {} jobs at once\n- {}\n- {} memory, {} available now\n",
+        "# Heavy problem report\n\n## What went wrong\n\n{}\n\n## Setup\n\n- Heavy {}, {}, {}, {} kept free\n- {}\n- {} memory, {} available now\n",
         note.map(str::trim).filter(|n| !n.is_empty()).unwrap_or("(Describe what you expected and what happened instead.)"),
-        env!("CARGO_PKG_VERSION"), if cfg.is_off() { "off" } else { "on" }, cfg.together, sys::describe(), gb(m.total_mb), gb(m.available_mb));
+        env!("CARGO_PKG_VERSION"), if cfg.is_off() { "off" } else { "on" }, cfg.together.map_or("as many jobs at once as fit".into(), |n| format!("at most {n} jobs at once")), gb(cfg.reserve_mb()), sys::describe(), gb(m.total_mb), gb(m.available_mb));
     let own = std::fs::read_to_string(cfg.home.join("commands.txt")).unwrap_or_default();
     let own = own.lines().filter(|l| l.starts_with("heavy ") || l.starts_with("light ")).count();
     out += &format!("- {own} command rules of the user's own\n- Covers {} to {}\n", local(t.db, from, "%Y-%m-%d %H:%M")?, local(t.db, to, "%Y-%m-%d %H:%M")?);

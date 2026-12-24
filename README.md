@@ -5,18 +5,18 @@
 Heavy stops AI coding sessions from running your computer out of memory.
 
 When several agents each start a big build, emulator or local model, every job is fine alone, but
-together they fill the memory. With Heavy, sessions ask first. A big job starts when there is clearly room, a few run
-together when they fit, and the rest wait their turn.
+together they fill the memory. With Heavy, sessions ask first. Big jobs run side by side for as long as they fit in
+memory, and the rest wait their turn.
 
 **Status:** early. It works on Mac and Linux. It has had the most use on one 36 GB Apple silicon Mac; on Linux it
 passes the same tests but is new. Windows isn't supported yet.
 
 ## What it does
 
-- **Checks real memory** before starting a job, and keeps a safety margin.
-- **Runs up to three jobs together** when they clearly fit. Performance tests can ask to run alone.
-- **Keeps the line fair.** Small jobs may slip ahead, but not forever: after 10 minutes, a big job that
-  could fit goes next.
+- **Checks real memory** before starting a job, and leaves 3 GB free. Change that with `heavy reserve 6G`, or in the app's Settings.
+- **Runs as many jobs together as fit in memory.** Performance tests can ask to run alone.
+- **Keeps the line fair.** Small jobs may slip ahead, but not forever: after 10 minutes, only those that
+  won't delay a waiting big job still can.
 - **Learns from earlier runs** of the same command, in case an estimate was too low or too high.
 - **Shares iOS, iPadOS, watchOS and visionOS simulators** between sessions, on a Mac.
 - **Spots deadlocks**, jobs that outgrow their estimate, and repeated crashes.

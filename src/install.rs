@@ -570,7 +570,7 @@ pub fn uninstall(cfg: &Config, delete_data: bool) -> Res<i32> {
     }
     if delete_data {
         for name in ["queue.db", "queue.db-journal", "queue.db-wal", "queue.db-shm", "history.db", "history.db-journal",
-                     "history.db-wal", "history.db-shm", "off", "together", "commands.txt", "tidy.lock"] {
+                     "history.db-wal", "history.db-shm", "off", "together", "reserve", "commands.txt", "tidy.lock"] {
             match std::fs::remove_file(cfg.home.join(name)) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
                 _ => {}

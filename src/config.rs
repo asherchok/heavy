@@ -4,14 +4,9 @@ use crate::sys::{self, Memory};
 use crate::Res;
 use std::path::PathBuf;
 
-pub const MARGIN_MB: f64 = 3.0 * 1024.0;
+/// Memory kept free for the system and the user's own apps, unless `heavy reserve` says otherwise.
+const RESERVE_MB: f64 = 3.0 * 1024.0;
 pub const DEFAULT_MB: f64 = 4.0 * 1024.0;
-/// Kept free on top of the margin when jobs run side by side, since estimates are often too low.
-pub const TOGETHER_MB: f64 = 1024.0;
-/// A third job joins only while the whole computer uses less than this percent of all cores.
-const TOGETHER_CPU: f64 = 60.0;
-/// A job this command has never finished before may need this much more than its estimate.
-pub const UNPROVEN: f64 = 1.5;
 /// Above this many times its estimate, a job is no longer taken at its word.
 pub const OVER: f64 = 1.25;
 /// Percent of all cores used by other programs before a measurement is called noisy.
@@ -38,11 +33,8 @@ pub struct Config {
     pub sim_speed: f64,
     /// After a simulator closed for a waiting job, no new one opens for this long, so the job gets the memory.
     pub made_way: f64,
-    /// Most jobs at once; 1 means strictly one at a time.
-    pub together: usize,
-    /// After a job starts, wait this long before another joins, to see what the first one uses.
-    pub stagger: f64,
-    pub together_cpu: f64,
+    /// Most jobs at once, if the user set a limit. Otherwise only memory decides. 1 means strictly one at a time.
+    pub together: Option<usize>,
     /// A job over its estimate gets the place to itself until it has stopped growing for this long.
     pub calm: f64,
     /// After waiting this long for memory, a job that could fit is no longer overtaken, for this long at a time.
@@ -66,9 +58,7 @@ impl Config {
         });
         let chosen = std::fs::read_to_string(home.join("together")).ok().and_then(|t| t.trim().parse().ok());
         Config {
-            together: chosen.unwrap_or(knob("HEAVY_TOGETHER", 3.0) as usize).max(1),
-            stagger: knob("HEAVY_STAGGER", 5.0),
-            together_cpu: knob("HEAVY_TOGETHER_CPU", TOGETHER_CPU),
+            together: Some(chosen.unwrap_or(knob("HEAVY_TOGETHER", 0.0) as usize)).filter(|n| *n > 0),
             calm: knob("HEAVY_CALM", 15.0),
             home,
             sessions,
@@ -93,6 +83,11 @@ impl Config {
 
     pub fn off_flag(&self) -> PathBuf {
         self.home.join("off")
+    }
+
+    /// Memory jobs must leave free. Read each time, so a change also reaches jobs that are already waiting.
+    pub fn reserve_mb(&self) -> f64 {
+        std::fs::read_to_string(self.home.join("reserve")).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(RESERVE_MB)
     }
 
     pub fn memory(&self) -> Res<Memory> {
