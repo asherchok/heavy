@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Heavy
+Comment=See and manage the memory-hungry jobs of your coding agents
+Exec=heavy-app
+Icon=com.asherchok.Heavy
+Categories=Development;
+Keywords=memory;queue;agents;builds;
+StartupNotify=true
