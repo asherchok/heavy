@@ -4,7 +4,7 @@ All systems share one version number.
 
 1. Change the version in `Cargo.toml` and run `cargo build`, so `Cargo.lock` follows. Merge that.
 2. Push a tag with the same number, such as `v1.2.0`.
-3. GitHub tests everything and builds each system, then waits for the owner to approve.
+3. GitHub tests everything and builds each system, the Linux app included, then waits for the owner to approve.
 4. Once approved, it signs the Mac downloads, has Apple notarize them and publishes the release.
 
 Versions below 1.0 are titled as a beta. If anything fails, nothing is published. To try it all without publishing, run the Release workflow by hand from the

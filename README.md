@@ -9,7 +9,7 @@ together they fill the memory. With Heavy, sessions ask first. Big jobs run side
 memory, and the rest wait their turn.
 
 **Status:** early. It works on Mac and Linux. It has had the most use on one 36 GB Apple silicon Mac; on Linux it
-passes the same tests but is new. Windows isn't supported yet.
+passes the same tests but is new, and so is the Linux app. Windows isn't supported yet.
 
 ## What it does
 
@@ -23,8 +23,8 @@ passes the same tests but is new. Windows isn't supported yet.
 - **Explains itself.** `heavy log` shows what it decided and why.
 - **Asks you** when a job can't fit, instead of guessing.
 
-Heavy keeps its records in `~/.heavy` and doesn't send them anywhere. The Mac app asks GitHub once a day whether there
-is a newer version, which you can turn off in its settings.
+Heavy keeps its records in `~/.heavy` and doesn't send them anywhere. The Mac and Linux apps ask GitHub once a day whether
+there is a newer version, which you can turn off in their settings.
 
 ## Install
 
@@ -35,7 +35,25 @@ Heavy works with several [coding agents](#coding-agents), and you choose which.
 **Mac:** download [Heavy.dmg](https://github.com/asherchok/heavy/releases/latest/download/Heavy.dmg), drag Heavy to
 Applications, open it, tick the agents that should use Heavy and click **Set up Heavy**. The app needs macOS 14 or later.
 
-**Linux, or a Mac from the terminal.** Run the same command again to update:
+**Linux, with the app.** The app is new. It needs GTK 4.14 and libadwaita 1.5 or later, which come with systems from
+2024 on, such as Ubuntu 24.04. This installs or updates it:
+
+```bash
+curl -fsSL https://github.com/asherchok/heavy/releases/latest/download/get.sh | sh -s -- --app
+```
+
+Then open Heavy from your apps menu. Or download it yourself:
+
+- **Debian or Ubuntu:** the .deb for [x86_64](https://github.com/asherchok/heavy/releases/latest/download/heavy-app-linux-x86_64.deb)
+  or [arm64](https://github.com/asherchok/heavy/releases/latest/download/heavy-app-linux-arm64.deb). Install it with
+  `sudo apt install ./heavy-app-linux-x86_64.deb`, open Heavy and set it up there.
+- **Any other:** the .tar.gz for [x86_64](https://github.com/asherchok/heavy/releases/latest/download/heavy-app-linux-x86_64.tar.gz)
+  or [arm64](https://github.com/asherchok/heavy/releases/latest/download/heavy-app-linux-arm64.tar.gz). Unpack it and run
+  `./heavy-app`, or `./install.sh` to add it to your apps menu. `./install.sh --remove` takes it out again.
+  If its small icons are missing, install librsvg.
+
+**Linux without the app, such as a server, or a Mac from the terminal.** On Linux this installs only the command, which
+works by itself. On a Mac the app comes too. Run it again to update:
 
 ```bash
 curl -fsSL https://github.com/asherchok/heavy/releases/latest/download/get.sh | sh
@@ -89,6 +107,12 @@ The Mac app also needs Xcode:
 ./app-macos/build_app.sh && open app-macos/build/Heavy.app
 ```
 
+The Linux app also needs GTK and libadwaita, on Ubuntu `sudo apt install libgtk-4-dev libadwaita-1-dev`:
+
+```bash
+cd app-linux && cargo run --release
+```
+
 ## Use
 
 Sessions do most of this themselves.
@@ -128,6 +152,7 @@ They use small pretend jobs, a throwaway folder and simulated memory readings.
 - `src/`: the `heavy` command, in Rust. What differs between systems is in `src/sys/`.
 - `src/rules.md`: what sessions are told.
 - `app-macos/`: the Mac app, in SwiftUI.
+- `app-linux/`: the Linux app, in Rust with GTK. `cargo test` there runs its own tests.
 - [RELEASING.md](RELEASING.md): how a new version is published.
 
 ## Licence

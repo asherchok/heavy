@@ -38,3 +38,15 @@ jobs:
         run: mkdir -p ~/.local/bin && cp target/release/heavy ~/.local/bin/heavy
       - run: swift test
         working-directory: app-macos
+  linux-app:
+    name: Linux app
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update -q && sudo apt-get install -yq libgtk-4-dev libadwaita-1-dev xvfb
+      - run: cargo build --release --locked
+      - name: Put the command where the app looks for it
+        run: mkdir -p ~/.local/bin && cp target/release/heavy ~/.local/bin/heavy
+      - run: xvfb-run -a dbus-run-session -- cargo test --locked
+        working-directory: app-linux

@@ -6,7 +6,7 @@ on:
   push:
     tags: ['v*']
   pull_request:
-    paths: [.github/workflows/release.yml, get.sh, app-macos/build_app.sh, package-mac.sh]
+    paths: [.github/workflows/release.yml, get.sh, app-macos/build_app.sh, package-mac.sh, app-linux/package.sh, 'app-linux/data/**', app-linux/Cargo.*]
   workflow_dispatch:
 permissions:
   contents: read
@@ -32,7 +32,7 @@ jobs:
           - { arch: x86_64, os: ubuntu-24.04 }
           - { arch: arm64, os: ubuntu-24.04-arm }
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - name: Build one that runs on any Linux
@@ -43,9 +43,16 @@ jobs:
           cargo build --release --locked --target "$target"
           mkdir out && cp "target/$target/release/heavy" LICENSE README.md out/
           out/heavy --version
-          tar -czf heavy-linux-${{ matrix.arch }}.tar.gz -C out .
+          mkdir packed && tar -czf packed/heavy-linux-${{ matrix.arch }}.tar.gz -C out .
+      - name: Build the app
+        run: |
+          sudo apt-get install -yq libgtk-4-dev libadwaita-1-dev desktop-file-utils
+          cargo build --release --locked --manifest-path app-linux/Cargo.toml
+          cp app-linux/target/release/heavy-app out/
+          desktop-file-validate app-linux/data/com.asherchok.Heavy.desktop
+          app-linux/package.sh out packed
       - uses: actions/upload-artifact@v7
-        with: { name: 'linux-${{ matrix.arch }}', path: heavy-linux-*.tar.gz, if-no-files-found: error }
+        with: { name: 'linux-${{ matrix.arch }}', path: packed/, if-no-files-found: error }
   mac:
     name: Build for Mac
     runs-on: macos-26
@@ -92,8 +99,24 @@ jobs:
           HEAVY_FROM="file://$PWD/files" sh get.sh
           ~/.local/bin/heavy run --mem 1G -- echo works
           grep -q 'resource manager' ~/.claude/CLAUDE.md
+          HEAVY_FROM="file://$PWD/files" sh get.sh --app
+      - name: The Linux app must open, and be easy to remove
+        if: runner.os == 'Linux'
+        run: |
+          arch=$(uname -m | sed s/aarch64/arm64/)
+          opens() { code=0; xvfb-run -a dbus-run-session -- timeout 15 "$1" || code=$?; [ $code = 124 ]; } # still open when stopped
+          sudo apt-get update -q && sudo apt-get install -yq xvfb "./files/heavy-app-linux-$arch.deb"
+          opens /usr/bin/heavy-app
+          sudo apt-get remove -yq heavy-app
+          opens ~/.local/bin/heavy-app
+          ~/.local/lib/heavy-app/install.sh --remove
+          [ ! -e ~/.local/bin/heavy-app ] && [ -x ~/.local/bin/heavy ]
+      - name: A changed file must be refused
+        run: |
           echo tampered >> files/heavy-macos.zip; for f in files/*.tar.gz; do echo tampered >> "$f"; done
-          if HEAVY_FROM="file://$PWD/files" sh get.sh; then echo "::error::It installed a changed file"; exit 1; fi
+          for option in "" --app; do
+            if HEAVY_FROM="file://$PWD/files" sh get.sh $option; then echo "::error::It installed a changed file"; exit 1; fi
+          done
   release:
     name: Sign and publish
     needs: [test, linux, mac, installer]
@@ -154,6 +177,9 @@ jobs:
           ```bash
           curl -fsSL https://github.com/asherchok/heavy/releases/latest/download/get.sh | sh
           ```
+
+          **Linux, with the new app:** end that line with `sh -s -- --app`, or install the `.deb` below on Debian or
+          Ubuntu. It needs a system from 2024 or later. Servers can use the command alone.
           N
           beta=
           # Not marked as a pre-release: the download links and the app's update check would skip it.
