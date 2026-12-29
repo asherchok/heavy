@@ -940,6 +940,33 @@ class Snapshot(Base):
         self.assertEqual(g["name"], "Detacher")
         self.assertIn(child, [x["pid"] for x in g["processes"]])
 
+    def test_antigravity_beside_codex(self):
+        """A code editor runs both agents, and the Antigravity app is open too. Each keeps its own name."""
+        source = "#include <unistd.h>\nint main(int c, char **v) { for (int i = 1; i < c; i++) if (!fork()) " \
+                 "{ execl(v[i], v[i], (char *)0); _exit(1); } sleep(60); }"
+        stand_in = self.dir + "/stand-in"
+        subprocess.run(["cc", "-x", "c", "-", "-o", stand_in], input=source, text=True, check=True)
+        paths = [self.dir + "/" + n for n in ("rider", "antigravity", "codex", "antigravity-app", "language_server")]
+        for path in paths:
+            shutil.copy(stand_in, path)
+        started = []
+        for args in (paths[:3], paths[3:]):
+            # Started by a process that ends at once, so they don't count as part of whoever runs the tests.
+            out = subprocess.run(["sh", "-c", '"$@" >/dev/null 2>&1 & echo $!', "sh"] + args, stdout=subprocess.PIPE,
+                                 text=True, start_new_session=True).stdout
+            started.append(int(out))
+            self.addCleanup(subprocess.run, "pkill -9 -P %d; kill -9 %d" % (started[-1], started[-1]), shell=True,
+                            stderr=subprocess.DEVNULL)
+
+        def found():
+            groups = self.snap()["groups"]
+            return {p["name"]: (g["kind"], (g["session"] or {}).get("agent")) for g in groups for p in g["processes"]
+                    if p["name"] in ("rider", "antigravity", "codex", "antigravity-app", "language_server")
+                    and (p["pid"] in started or g["session"])}
+        want = {"rider": ("other", None), "antigravity": ("session", "Antigravity"), "codex": ("session", "Codex"),
+                "antigravity-app": ("session", "Antigravity"), "language_server": ("session", "Antigravity")}
+        self.until(lambda: found() == want, "each agent under its own name")
+
     def test_jobs_and_history(self):
         self.session("sub", "Submitter", "sleep 60; :")
         self.start("run", "--name", "demo", "--", "sleep", "30", session="sub")
