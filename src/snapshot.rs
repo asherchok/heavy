@@ -20,7 +20,9 @@ const AI_APPS: &[&str] = &["Claude", "ChatGPT", "Codex", "Ollama", "ComfyUI", "L
                           "Antigravity"];
 const AI_COMMANDS: &[(&str, &str)] = &[("claude", "Claude Code"), ("codex", "Codex"), ("opencode", "OpenCode"),
                                        ("gemini", "Gemini CLI"), ("aider", "Aider"), ("copilot", "Copilot CLI"),
-                                       ("cursor-agent", "Cursor"), ("agy", "Antigravity CLI"), ("Antigravity", "Antigravity")];
+                                       ("cursor-agent", "Cursor"), ("agy", "Antigravity CLI"), ("Antigravity", "Antigravity"),
+                                       // On Linux: the app, and the agent that JetBrains editors run.
+                                       ("antigravity-app", "Antigravity"), ("antigravity", "Antigravity")];
 
 #[derive(Clone, Serialize)]
 struct Session {
