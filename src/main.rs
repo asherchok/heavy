@@ -268,7 +268,7 @@ fn run(cfg: &Config, r: Request) -> Res<i32> {
     if let Some(ticket) = std::env::var("HEAVY_TICKET").ok().and_then(|t| t.parse().ok()) {
         if s.locked(|t| t.job(ticket))?.is_some_and(|p| p.state == "running") {
             drop(s); // already inside a slot: use the parent's
-            let e = sys::replace_self(Command::new(&r.argv[0]).args(&r.argv[1..]));
+            let e = sys::replace_self(&mut sys::program(&r.argv, "."));
             say(&format!("could not start {}: {e}", r.argv[0]));
             return Ok(127);
         }
@@ -277,7 +277,7 @@ fn run(cfg: &Config, r: Request) -> Res<i32> {
         drop(s);
         report::note(cfg, &session_id(), "ran while off", &report::program(cfg, &r.argv), "");
         tell_off(cfg);
-        let e = sys::replace_self(Command::new(&r.argv[0]).args(&r.argv[1..]));
+        let e = sys::replace_self(&mut sys::program(&r.argv, "."));
         say(&format!("could not start {}: {e}", r.argv[0]));
         return Ok(127);
     }
@@ -368,12 +368,20 @@ fn run(cfg: &Config, r: Request) -> Res<i32> {
     }
 }
 
-/// Only the process that was already waiting may do this: it became this version in place.
+/// Only the process that was already waiting may do this: it became this version in place. Windows can't do that, so there
+/// the new version runs below the waiting process and takes its job over.
 fn carry_on(cfg: &Config, id: i64) -> Res<i32> {
     let mut s = Store::open(cfg)?;
     sys::catch_stop_requests();
     let (owner, start) = me(&sys::processes()?)?;
-    let mine = s.locked(|t| Ok(t.job(id)?.is_some_and(|j| j.state == "queued" && j.owner == owner && j.owner_start == start)))?;
+    let mine = s.locked(|t| {
+        let mine = t.job(id)?.is_some_and(|j| j.state == "queued" && (j.owner == owner && j.owner_start == start
+            || cfg!(windows) && j.owner == sys::parent_pid()));
+        if mine {
+            t.update("owner=?, owner_start=?", params![owner, start, id])?;
+        }
+        Ok(mine)
+    })?;
     if !mine {
         say(&format!("#{id} isn't waiting here; use `heavy resume {id}` for a parked job"));
         return Ok(EX_USAGE);
@@ -433,8 +441,7 @@ fn in_background(cfg: &Config, id: Option<i64>) -> Res<i32> {
     }
     let mut cmd = Command::new(std::env::current_exe()?);
     cmd.args(args).stdin(std::process::Stdio::null()).stdout(file.try_clone()?).stderr(file);
-    sys::isolate(&mut cmd);
-    let mut child = cmd.spawn()?;
+    let mut child = sys::start_apart(&mut cmd)?;
     let owner = child.id() as i32;
     let off = cfg.is_off();
     let mut s = Store::open(cfg)?;
@@ -650,7 +657,7 @@ fn status(cfg: &Config, json: bool) -> Res<i32> {
         out += if active.is_empty() { "Active: nothing running or waiting\n" } else { "Active:\n" };
         for j in &active {
             let since = if ["running", "serving", "lingering"].contains(&j.state.as_str()) { j.started } else { None };
-            let folder = j.cwd.rsplit('/').next().unwrap_or("");
+            let folder = j.cwd.rsplit(['/', '\\']).next().unwrap_or("");
             out += &format!("  #{:<4} {:<9} {:<6} {:<24.24} reserved {}, peak {}  {folder}  {}\n",
                             j.id, j.state, ago(since.unwrap_or(j.submitted)), j.name, gb(j.mem), gb(j.peak), j.note);
         }
@@ -716,6 +723,7 @@ fn print(text: Res<String>) -> Res<i32> {
 }
 
 fn main() {
+    sys::prepare();
     let cfg = Config::load();
     let result = match Cli::parse().cmd {
         // Inside a job, the job itself already runs apart from the agent's command.

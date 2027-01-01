@@ -53,7 +53,7 @@ fn claude_sessions(cfg: &Config, procs: &Procs) -> Vec<Session> {
             let name = Some(text("name")).filter(|n| !n.is_empty());
             Some(Session {
                 id: text("sessionId"),
-                name: name.unwrap_or_else(|| cwd.rsplit('/').next().unwrap_or("Session").to_string()),
+                name: name.unwrap_or_else(|| cwd.rsplit(['/', '\\']).next().unwrap_or("Session").to_string()),
                 agent: "Claude Code".into(),
                 status: text("status"),
                 cwd,

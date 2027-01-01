@@ -397,13 +397,12 @@ fn execute(cfg: &Config, s: &mut Store, j: &Job) -> Res<i32> {
     let argv: Vec<String> = serde_json::from_str(&j.argv)?;
     let open = if j.service { "; it stays open, so other jobs can run beside it" } else { "" };
     say(&format!("#{id} started: {} (reserved {}){open}", j.name, gb(j.mem)));
-    let mut cmd = Command::new(&argv[0]);
-    cmd.args(&argv[1..]).current_dir(&j.cwd).env("HEAVY_TICKET", id.to_string());
+    let mut cmd = sys::program(&argv, &j.cwd);
+    cmd.current_dir(&j.cwd).env("HEAVY_TICKET", id.to_string());
     if std::io::stdin().is_terminal() {
         cmd.stdin(Stdio::null());
     }
-    sys::isolate(&mut cmd);
-    let mut child = match cmd.spawn() {
+    let mut child = match sys::start_job(&mut cmd) {
         Ok(c) => c,
         Err(e) => {
             s.locked(|t| {
