@@ -1,5 +1,4 @@
-use super::unix::Helper;
-use super::{Memory, Proc, Procs};
+use super::{Helper, Memory, Proc, Procs};
 use std::ffi::CString;
 use std::io;
 use std::process::{Command, Stdio};

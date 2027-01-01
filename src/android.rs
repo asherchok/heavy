@@ -21,10 +21,14 @@ fn ports() -> impl Iterator<Item = u32> {
     (5554..=5584).rev().step_by(2)
 }
 
+fn tool(sdk: &Path, name: &str) -> PathBuf {
+    sdk.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+}
+
 /// Where the SDK is, if its emulator is installed.
 pub fn sdk(home: &Path) -> Option<PathBuf> {
     let named = ["ANDROID_HOME", "ANDROID_SDK_ROOT"].into_iter().filter_map(std::env::var_os).map(PathBuf::from);
-    named.chain(["Library/Android/sdk", "Android/Sdk"].map(|p| home.join(p))).find(|p| p.join("emulator/emulator").exists())
+    named.chain(["Library/Android/sdk", "Android/Sdk", "AppData/Local/Android/Sdk"].map(|p| home.join(p))).find(|p| tool(p, "emulator/emulator").exists())
 }
 
 fn avd_home(cfg: &Config) -> PathBuf {
@@ -33,7 +37,7 @@ fn avd_home(cfg: &Config) -> PathBuf {
 }
 
 pub fn adb(cfg: &Config) -> Option<PathBuf> {
-    Some(cfg.android.as_ref()?.join("platform-tools/adb"))
+    Some(tool(cfg.android.as_ref()?, "platform-tools/adb"))
 }
 
 /// An open emulator, whoever opened it.
@@ -49,11 +53,11 @@ pub fn running(cfg: &Config) -> Res<Vec<Open>> {
     if cfg.test && cfg.android.is_none() {
         return Ok(vec![]);
     }
-    let only = cfg.android.as_ref().filter(|_| cfg.test).map(|p| p.to_string_lossy());
+    let only = cfg.android.as_ref().filter(|_| cfg.test).map(|p| p.to_string_lossy().replace('\\', "/"));
     Ok(sys::command_lines()?.into_iter().filter_map(|(pid, line)| {
         let (program, _) = line.split_once(" -").or_else(|| line.split_once(" @"))?;
         let name = program.rsplit('/').next()?;
-        if !name.starts_with("qemu-system-") || name.contains(' ') || only.as_ref().is_some_and(|o| !line.contains(&**o)) {
+        if !name.starts_with("qemu-system-") || name.contains(' ') || only.as_ref().is_some_and(|o| !line.contains(o.as_str())) {
             return None;
         }
         let words: Vec<&str> = line[program.len()..].split_whitespace().collect();
@@ -114,7 +118,7 @@ pub fn devices(cfg: &Config) -> Res<Vec<Device>> {
             else if get("hw.device.name").contains("fold") { "foldable fold" }
             else if across >= 600.0 { "tablet" }
             else { "phone" };
-        let image = get("image.sysdir.1").split('/').find(|p| p.starts_with("android-")).map(String::from);
+        let image = get("image.sysdir.1").split(['/', '\\']).find(|p| p.starts_with("android-")).map(String::from);
         let now = open.iter().find(|o| o.avd == name);
         all.push(Device {
             udid: name.into(),
@@ -242,16 +246,15 @@ pub fn answers(adb: &str, serial: &str) -> bool {
 /// Open a device without a window and wait until it can be used. Err says why it couldn't.
 pub fn open(cfg: &Config, d: &Device, serial: &str) -> Res<Result<(), String>> {
     let sdk = cfg.android.as_ref().ok_or("Android's emulator isn't installed")?;
-    let adb = sdk.join("platform-tools/adb");
+    let adb = tool(sdk, "platform-tools/adb");
     let log = cfg.home.join(format!("{serial}.log"));
     let file = std::fs::File::create(&log)?;
     sys::private_file(&log)?;
-    let mut cmd = Command::new(sdk.join("emulator/emulator"));
+    let mut cmd = Command::new(tool(sdk, "emulator/emulator"));
     // No snapshots: what is installed stays on its disk, and the user's own quick-start state isn't overwritten.
     cmd.args(["-avd", &d.udid, "-port", serial.trim_start_matches("emulator-"), "-no-window", "-no-audio", "-no-boot-anim", "-no-snapshot"])
         .stdin(Stdio::null()).stdout(file.try_clone()?).stderr(file);
-    sys::isolate(&mut cmd); // so it outlives this command
-    let mut child = cmd.spawn()?;
+    let mut child = sys::start_apart(&mut cmd)?;
     let begun = Instant::now();
     loop {
         if child.try_wait()?.is_some() {

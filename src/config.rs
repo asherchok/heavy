@@ -55,12 +55,12 @@ impl Config {
             _ => default,
         };
         let home = test_home.map(PathBuf::from).unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".heavy")
+            sys::home().join(".heavy")
         });
         let sessions = std::env::var_os("HEAVY_SESSIONS").filter(|_| test).map(PathBuf::from).unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".claude/sessions")
+            sys::home().join(".claude/sessions")
         });
-        let user_home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+        let user_home = sys::home();
         let android = if test { std::env::var_os("HEAVY_ANDROID").map(PathBuf::from) } else { crate::android::sdk(&user_home) };
         let chosen = std::fs::read_to_string(home.join("together")).ok().and_then(|t| t.trim().parse().ok());
         Config {

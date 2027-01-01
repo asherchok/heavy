@@ -2,8 +2,11 @@
 
 Run everything:  ./run_tests.sh      One group:  python3 test_heavy.py Races
 """
+import ctypes
+import hashlib
 import json
 import os
+import platform
 import re
 import shutil
 import sqlite3
@@ -15,21 +18,283 @@ import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-HEAVY = os.path.join(HERE, "target", "release", "heavy")
+WINDOWS = os.name == "nt"
+EXE = ".exe" if WINDOWS else ""
+# Windows needs real programs where a script does elsewhere. Setting the variable tries those on a Mac or Linux.
+COMPILED = WINDOWS or "HEAVY_TEST_COMPILED" in os.environ
+
+
+def slashes(path):
+    """Windows takes either kind, and only this one means the same inside bash."""
+    return path.replace("\\", "/") if WINDOWS else path
+
+
+HEAVY = slashes(os.path.join(HERE, "target", "release", "heavy" + EXE))
 HOOK = [HEAVY, "hook"]
+PYTHON = slashes(sys.executable) if WINDOWS else "/usr/bin/python3"
+OWN_GROUP = {"creationflags": 0x200} if WINDOWS else {"start_new_session": True}  # CREATE_NEW_PROCESS_GROUP
+SHELL, TOOLS = ["/bin/sh", "-c"], ""
+LAST_PID = "echo $!"
+if WINDOWS:
+    _git = [os.path.join(os.environ.get(v, ""), "Git") for v in ("ProgramFiles", "ProgramW6432")]
+    _git += [os.path.dirname(os.path.dirname(shutil.which("git") or ""))]
+    _git = slashes(next((g for g in _git if os.path.exists(g + "/bin/bash.exe")), "C:/Program Files/Git"))
+    SHELL, TOOLS = [_git + "/bin/bash.exe", "-c"], os.path.normpath(_git + "/usr/bin")  # never System32's bash, which is WSL
+    LAST_PID = "sleep 1; cat /proc/$!/winpid"  # Git Bash has numbers of its own, and Windows' changes as the program starts
+
+    def open(path, mode="r", *args, _open=open, **kw):
+        """Text is the same on every system: UTF-8, and lines that end the way bash needs."""
+        if "b" not in mode and not args:
+            kw.setdefault("encoding", "utf-8")
+            if "r" not in mode:
+                kw.setdefault("newline", "\n")
+        return _open(path, mode, *args, **kw)
+
+    _kernel, _nt, _ptr, _u32 = ctypes.WinDLL("kernel32"), ctypes.WinDLL("ntdll"), ctypes.c_void_p, ctypes.c_uint32
+    for _f, _returns, _takes in ((_kernel.OpenProcess, _ptr, [_u32, ctypes.c_int, _u32]), (_kernel.CloseHandle, ctypes.c_int, [_ptr]),
+                                 (_kernel.WaitForSingleObject, _u32, [_ptr, _u32]), (_kernel.GetProcessTimes, ctypes.c_int, [_ptr] * 5),
+                                 (_kernel.CreateToolhelp32Snapshot, _ptr, [_u32, _u32]), (_kernel.Process32FirstW, ctypes.c_int, [_ptr, _ptr]),
+                                 (_kernel.Process32NextW, ctypes.c_int, [_ptr, _ptr]), (_kernel.GlobalMemoryStatusEx, ctypes.c_int, [_ptr]),
+                                 (_nt.NtQueryInformationProcess, ctypes.c_int32, [_ptr, ctypes.c_int, _ptr, _u32, _ptr])):
+        _f.restype, _f.argtypes = _returns, _takes
+
+    class _Entry(ctypes.Structure):
+        _fields_ = [("size", _u32), ("usage", _u32), ("pid", _u32), ("heap", ctypes.c_size_t), ("module", _u32), ("threads", _u32),
+                    ("parent", _u32), ("priority", ctypes.c_int32), ("flags", _u32), ("name", ctypes.c_wchar * 260)]
+
+
+def programs():
+    """pid -> (parent's pid, command line, when it started) of everything running. Only Windows needs the last."""
+    if not WINDOWS:
+        out = subprocess.run(["ps", "-axwwo", "pid=,ppid=,args="], stdout=subprocess.PIPE, universal_newlines=True).stdout
+        rows = [line.split(None, 2) for line in out.splitlines()]
+        return {int(r[0]): (int(r[1]), r[2], 0) for r in rows if len(r) == 3}
+    found, e = {}, _Entry(size=ctypes.sizeof(_Entry))
+    listing = _kernel.CreateToolhelp32Snapshot(2, 0)
+    more = _kernel.Process32FirstW(listing, ctypes.byref(e))
+    while more:
+        line, times = e.name, (ctypes.c_uint64 * 4)()
+        handle = _kernel.OpenProcess(0x1000, 0, e.pid)
+        if handle:
+            _kernel.GetProcessTimes(handle, *(ctypes.byref(times, 8 * i) for i in range(4)))
+            text = ctypes.create_string_buffer(70000)
+            if _nt.NtQueryInformationProcess(handle, 60, text, len(text), None) == 0:  # its command line
+                at = _ptr.from_buffer(text, ctypes.sizeof(_ptr)).value
+                line = ctypes.wstring_at(at, ctypes.c_uint16.from_buffer(text).value // 2) if at else line
+            _kernel.CloseHandle(handle)
+        found[e.pid] = (e.parent, line, times[0])
+        more = _kernel.Process32NextW(listing, ctypes.byref(e))
+    _kernel.CloseHandle(listing)
+    return found
+
+
+def alive(pid):
+    if WINDOWS:
+        handle = _kernel.OpenProcess(0x100000, 0, pid)
+        running = bool(handle) and _kernel.WaitForSingleObject(handle, 0) == 0x102  # it hasn't ended
+        if handle:
+            _kernel.CloseHandle(handle)
+        return running
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def kill(pid):
+    try:
+        os.kill(pid, 9)
+    except OSError:
+        pass  # it has just ended
+
+
+def end_group(*pids):
+    """End programs started with OWN_GROUP, and everything they started."""
+    if not WINDOWS:
+        for pid in pids:
+            os.killpg(pid, signal.SIGKILL)
+        return
+    procs, todo, found = programs(), list(pids), set()
+    earliest = procs[os.getpid()][2]  # a much older program may name a parent whose number has been used again
+    while todo:
+        at = todo.pop()
+        found.add(at)
+        since = procs[at][2] if at in procs else earliest
+        todo += [pid for pid, (parent, _, began) in procs.items() if parent == at and began >= since and pid not in found]
+    for pid in found:
+        kill(pid)
+
+
+def ask_to_stop(p):
+    p.send_signal(signal.CTRL_BREAK_EVENT if WINDOWS else signal.SIGTERM)
+
+
+def remove_folder(path):
+    """Windows can't delete what is still open, and a program that has just ended may take a moment to let go."""
+    for left in range(60, -1, -1):
+        try:
+            return shutil.rmtree(path)
+        except OSError:
+            if not os.path.exists(path):
+                return
+            if not left:
+                raise
+        if WINDOWS and left == 30:
+            for pid, (_, line, _) in programs().items():
+                if path in slashes(line):
+                    kill(pid)
+        time.sleep(0.2)
+
+
+STAND_IN = r"""
+use std::{env, fs, io::Write, path::Path, process::{exit, Command, Stdio}, thread::sleep, time::Duration};
+
+#[cfg(windows)]
+fn alive(pid: u32) -> bool {
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
+        fn WaitForSingleObject(handle: *mut std::ffi::c_void, ms: u32) -> u32;
+    }
+    unsafe { let h = OpenProcess(0x100000, 0, pid); !h.is_null() && WaitForSingleObject(h, 0) == 258 }
+}
+#[cfg(not(windows))]
+fn alive(pid: u32) -> bool {
+    extern "C" { fn kill(pid: i32, signal: i32) -> i32; }
+    unsafe { kill(pid as i32, 0) == 0 }
+}
+fn nap(seconds: f64) { sleep(Duration::from_secs_f64(seconds)) }
+fn add(path: &str, line: String) {
+    let mut f = fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+    f.write_all((line + "\n").as_bytes()).unwrap();
+}
+fn hold(mb: usize) -> Vec<u8> {
+    let mut v = vec![0u8; mb << 20];
+    for i in (0..v.len()).step_by(4096) { v[i] = (i >> 12) as u8 | 1 }
+    v
+}
+
+fn main() {
+    let me = env::current_exe().unwrap();
+    let args: Vec<String> = env::args().skip(1).collect();
+    // What to do is given directly, or stands in a file beside it. That leaves the arguments for what it pretends to be.
+    let plan: Vec<String> = if args.first().is_some_and(|a| a == "--do") { args[1..].to_vec() } else {
+        fs::read_to_string(me.with_extension("does")).expect("nothing to do").split_whitespace().map(String::from).collect()
+    };
+    let p = |i: usize| plan[i].as_str();
+    let n = |i: usize| plan[i].parse::<f64>().unwrap();
+    let again = |todo: &[&str]| Command::new(&me).arg("--do").args(todo).spawn().unwrap();
+    let folder = me.parent().and_then(Path::parent).unwrap().to_string_lossy().trim_start_matches(r"\\?\").replace('\\', "/");
+    let sdk = |name: &str| format!("{folder}/{name}");
+    let there = |path: String| Path::new(&path).exists();
+    match p(0) {
+        "sleep" => nap(n(1)),
+        "exit" => exit(n(1) as i64 as i32),
+        "hold" => { let v = hold(n(1) as usize); nap(n(2)); std::hint::black_box(&v); }
+        // FILE COUNT: an agent with so many programs under it, whose numbers go into the file
+        "children" => {
+            let all: Vec<_> = (0..n(2) as usize).map(|_| again(&["sleep", "90"])).collect();
+            for c in &all { add(p(1), c.id().to_string()) }
+            nap(90.0)
+        }
+        // FILE DEPTH MB ROOT MIDDLE: each starts the next, and the last holds the memory. The first and those between
+        // end after so many seconds.
+        "chain" => {
+            add(p(1), std::process::id().to_string());
+            let depth = n(2) as usize;
+            if depth == 0 { let v = hold(n(3) as usize); nap(90.0); std::hint::black_box(&v); return }
+            again(&["chain", p(1), &(depth - 1).to_string(), p(3), p(5), p(5)]);
+            nap(n(4))
+        }
+        // FILE PROGRAM...: start a program that then belongs to nobody
+        "launch" => {
+            let c = Command::new(p(2)).args(&plan[3..]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+            add(p(1), c.id().to_string())
+        }
+        "programs" => {
+            for path in &plan[1..] { Command::new(path).args(["--do", "sleep", "60"]).spawn().unwrap(); }
+            nap(60.0)
+        }
+        "emulator" => {
+            add(&sdk("log"), format!("emulator {}", args.join(" ")));
+            if there(sdk("fail")) {
+                println!("INFO    | starting\nERROR   | Not enough space to create userdata partition");
+                exit(1)
+            }
+            let end = if cfg!(windows) { ".exe" } else { "" };
+            exit(Command::new(sdk("emulator/qemu-system-fake") + end).args(&args).status().unwrap().code().unwrap_or(1))
+        }
+        "qemu" => {
+            let port = args.iter().position(|a| a == "-port").map_or("5554", |i| args[i + 1].as_str());
+            let me = sdk("run/emulator-") + port;
+            let off = me.clone() + ".off";
+            let _ = fs::remove_file(&off);
+            nap(0.3);
+            fs::write(&me, std::process::id().to_string()).unwrap();
+            while there(folder.clone()) && !there(off.clone()) { nap(0.1) }
+            let _ = (fs::remove_file(&me), fs::remove_file(&off));
+        }
+        "adb" => {
+            add(&sdk("log"), format!("adb {}", args.join(" ")));
+            let it = sdk("run/") + args.get(1).map_or("", String::as_str);
+            if args.first().map_or("", String::as_str) != "-s" || !fs::read_to_string(&it).is_ok_and(|t| t.trim().parse().is_ok_and(alive)) {
+                eprintln!("error: device not found");
+                exit(1)
+            }
+            match args[2..].join(" ").as_str() {
+                "shell getprop sys.boot_completed" if !there(sdk("never-ready")) => println!("1"),
+                "shell reboot -p" if !there(sdk("ignore-poweroff")) => fs::write(it + ".off", "").unwrap(),
+                _ => {}
+            }
+        }
+        other => panic!("can't {other}"),
+    }
+}
+"""
+
+
+def compiled():
+    """One small program that can pretend to be others. Made on first use, and kept beside Heavy."""
+    path = slashes(os.path.join(HERE, "target", "stand-in-%s%s" % (hashlib.sha256(STAND_IN.encode()).hexdigest()[:12], EXE)))
+    if not os.path.exists(path):
+        folder = tempfile.mkdtemp(dir=os.path.join(HERE, "target"))
+        try:
+            rustc = os.path.expanduser("~/.cargo/bin/rustc" + EXE)
+            rustc = rustc if os.path.exists(rustc) else "rustc"
+            subprocess.run([rustc, "--edition=2021", "--crate-name", "stand_in", "-o", folder + "/it" + EXE, "-"], cwd=HERE,
+                           input=STAND_IN.encode(), check=True)
+            os.replace(folder + "/it" + EXE, path)
+        except OSError:
+            if not os.path.exists(path):  # or another group was quicker
+                raise
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+    return path
+
+
+def stand_in(path, does=None):
+    """Put it at this path, without an ending. Returns the path with one."""
+    shutil.copy(compiled(), path + EXE)
+    if does:
+        with open(path + ".does", "w") as f:
+            f.write(does)
+    return path + EXE
 
 
 class Base(unittest.TestCase):
     knobs = {}
 
     def setUp(self):
-        self.dir = os.path.realpath(tempfile.mkdtemp(prefix="heavytest"))
+        self.dir = slashes(os.path.realpath(tempfile.mkdtemp(prefix="heavytest")))
+        self.addCleanup(remove_folder, self.dir)  # last, once nothing uses it
         self.log = os.path.join(self.dir, "log")
         self.avail = os.path.join(self.dir, "avail")
         self.memory(20)
         self.env = {k: v for k, v in os.environ.items() if k != "HEAVY_TICKET"}
         self.env.update(HEAVY_HOME=self.dir + "/h", HEAVY_FAKE_AVAIL=self.avail, HEAVY_POLL="0.2",
                         HEAVY_TOGETHER="1", CLAUDE_CODE_SESSION_ID="s1", **self.knobs)
+        if WINDOWS:
+            self.env["PATH"] = TOOLS + ";" + self.env["PATH"]
         self.procs = []
 
     def tearDown(self):
@@ -39,25 +304,35 @@ class Base(unittest.TestCase):
             try:
                 p.communicate(timeout=15)  # let it stop its job first
             except subprocess.TimeoutExpired:
-                p.kill()
+                end_group(p.pid) if WINDOWS else p.kill()
                 p.communicate()
-        shutil.rmtree(self.dir)
+        if WINDOWS:
+            end_group(*(p.pid for p in self.procs))  # a helper that is still running keeps the folder in use
+
+    def home_at(self, path):
+        self.home = self.env["HOME"] = self.env["USERPROFILE"] = path
 
     def memory(self, gb, level=1):
+        if WINDOWS and os.path.exists(self.avail):  # a file that is being read can't be replaced, so change it in one go
+            with open(self.avail, "r+b") as f:
+                f.write(("%s %s" % (gb, level)).ljust(24).encode())
+            return
         with open(self.avail + ".new", "w") as f:
-            f.write("%s %s" % (gb, level))
+            f.write(("%s %s" % (gb, level)).ljust(24))
         os.rename(self.avail + ".new", self.avail)
 
     def start(self, *args, session="s1", **kw):
+        if WINDOWS:
+            kw.update(OWN_GROUP)  # so it can be asked to stop without asking the tests too
         p = subprocess.Popen([HEAVY] + list(args), env=dict(self.env, CLAUDE_CODE_SESSION_ID=session),
                              cwd=self.dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             universal_newlines=True, **kw)
+                             encoding="utf-8", **kw)
         self.procs.append(p)
         return p
 
     def cli(self, *args, **kw):
         p = self.start(*args, **kw)
-        out, err = p.communicate(timeout=60)
+        out, err = p.communicate(timeout=180 if sys.platform == "win32" else 60)
         return p.returncode, out, err
 
     def status(self):
@@ -134,8 +409,7 @@ class Order(Base):
 
 class Update(Base):
     def test_waiting_jobs_switch_to_a_new_version(self):
-        import shutil
-        mine = self.dir + "/heavy"
+        mine = self.dir + "/heavy" + EXE
         shutil.copy(HEAVY, mine)
         self.start("run", "--", "sleep", "6")
         self.state(1, "running")
@@ -144,6 +418,16 @@ class Update(Base):
                                  cwd=self.dir, stdin=subprocess.DEVNULL, stderr=err)
         self.procs.append(p)
         self.state(2, "queued")
+        if WINDOWS:  # a program in use can be moved away but not replaced, and only a real program can take over
+            shutil.copy(HEAVY, self.dir + "/new.exe")
+            os.rename(mine, self.dir + "/old.exe")
+            os.rename(self.dir + "/new.exe", mine)
+            self.until(lambda: any(self.dir in slashes(line) and line.endswith("carry-on 2") for _, line, _ in programs().values()),
+                       "the new one taking over", 10)
+            self.assertEqual(p.wait(timeout=30), 0)
+            self.assertEqual(self.lines(), ["+waited", "-waited"])
+            self.assertEqual(self.cli("carry-on", "2")[0], 2)
+            return
         # The "update" notes that it was used, then hands over to the real thing.
         with open(self.dir + "/new", "w") as f:
             f.write('#!/bin/bash\necho "$@" >> "%s/used"\nexec "%s" "$@"\n' % (self.dir, HEAVY))
@@ -157,7 +441,7 @@ class Update(Base):
 
 
 class Crashes(Base):
-    @unittest.skipUnless(sys.platform == "darwin", "Linux counts start times from when it booted")
+    @unittest.skipUnless(sys.platform == "darwin", "others don't give start times as a time of day")
     def test_jobs_survive_a_change_of_time_zone(self):
         w = self.start("run", "--", "sleep", "3")
         self.state(1, "running")
@@ -195,13 +479,13 @@ class Crashes(Base):
         self.assertEqual(self.lines(), ["+orphan", "-orphan", "+after", "-after"])
 
     def test_terminating_wrapper_stops_the_job(self):
-        w = self.start("run", "--", "bash", "-c", "sleep 300 & echo $! > '%s'; wait" % self.log)
+        w = self.start("run", "--", "bash", "-c", "sleep 300 & (%s) > '%s'; wait" % (LAST_PID, self.log))
         self.until(self.lines, "job started")
         pid = int(self.lines()[0])
-        w.send_signal(signal.SIGTERM)
+        self.assertTrue(alive(pid))
+        ask_to_stop(w)
         w.wait(timeout=20)
-        with self.assertRaises(OSError):
-            os.kill(pid, 0)
+        self.assertFalse(alive(pid))
         self.assertEqual(self.job(1)["state"], "cancelled")
 
 
@@ -317,7 +601,7 @@ class Together(Base):
         self.env["HEAVY_CALM"] = "4"
         self.memory(30)
         grow = "import time; a = bytearray(120 << 20); a[::4096] = b'x' * len(a[::4096]); time.sleep(20)"
-        self.start("run", "--mem", "50M", "--", "/usr/bin/python3", "-c", grow, session="liar")
+        self.start("run", "--mem", "50M", "--", PYTHON, "-c", grow, session="liar")
         self.state(1, "running")
         self.until(lambda: self.job(1)["peak"] > 100, "it outgrowing its estimate")
         self.begin("b", "1G")
@@ -388,10 +672,9 @@ class Install(Base):
 
     def setUp(self):
         super().setUp()
-        self.home = self.dir + "/home"
+        self.home_at(self.dir + "/home")
         self.claude = self.home + "/.claude"
         os.makedirs(self.claude)
-        self.env["HOME"] = self.home
         self.env.pop("CLAUDE_CONFIG_DIR", None)
 
     def put(self, name, text):
@@ -406,7 +689,7 @@ class Install(Base):
             return f.read()
 
     def installed(self):
-        return os.path.exists(self.home + "/.local/bin/heavy")
+        return os.path.exists(self.home + "/.local/bin/heavy" + EXE)
 
     def uninstall(self, *args):
         return self.cli("uninstall", "--user-said-so", *args)
@@ -420,7 +703,7 @@ class Install(Base):
         self.assertTrue(rules.startswith(self.RULES))
         self.assertIn("always call it Heavy, in bold", rules)
         self.assertNotIn("{GB}", rules)
-        self.assertIn("ANDROID_SERIAL=<serial>", rules)
+        self.assertIn("$env:ANDROID_SERIAL='<serial>';" if WINDOWS else "ANDROID_SERIAL=<serial>", rules)
         for apples in ("iPhone", "visionOS", "UDID"):  # only a Mac has those
             self.assertEqual(apples in rules, sys.platform == "darwin", apples)
         self.assertEqual("this Mac" in rules, sys.platform == "darwin")
@@ -453,7 +736,7 @@ class Install(Base):
         self.assertTrue(self.read("CLAUDE.md").endswith(self.RULES))
         self.assertEqual(self.read("CLAUDE.md").count("# Heavy is the resource manager"), 1)
         groups = json.loads(self.read("settings.json"))["hooks"]["PreToolUse"]
-        self.assertEqual([g["matcher"] for g in groups], ["Bash|mcp__Claude_Code_iOS_Simulator__control"])
+        self.assertEqual([g["matcher"] for g in groups], ["Bash|PowerShell" if WINDOWS else "Bash|mcp__Claude_Code_iOS_Simulator__control"])
         self.uninstall()
         self.assertEqual(self.read("CLAUDE.md"), self.RULES)
 
@@ -468,7 +751,12 @@ class Install(Base):
     def test_linked_files_stay_linked(self):
         with open(self.dir + "/dotfile.md", "w") as f:
             f.write(self.RULES)
-        os.symlink(self.dir + "/dotfile.md", self.claude + "/CLAUDE.md")
+        try:
+            os.symlink(self.dir + "/dotfile.md", self.claude + "/CLAUDE.md")
+        except OSError as e:
+            if WINDOWS and e.winerror == 1314:
+                self.skipTest("this Windows account may not make links")
+            raise
         self.cli("install")
         self.assertTrue(os.path.islink(self.claude + "/CLAUDE.md"))
         with open(self.dir + "/dotfile.md") as f:
@@ -553,7 +841,8 @@ class Report(Base):
         self.cli("run", "--", tool, "zebra", session="zebra-session")
         text = self.report()
         self.assertNotIn(secret, text.lower())
-        for name in (self.dir, os.path.expanduser("~"), os.path.basename(os.path.expanduser("~")), os.uname().nodename):
+        user = os.path.expanduser("~")
+        for name in (self.dir, self.dir.replace("/", os.sep), user, slashes(user), os.path.basename(user), platform.node()):
             self.assertNotIn(name, text)
         self.assertIn("Program 1", text)
         self.assertIn("Session A ran Program 1 with Heavy off", text)
@@ -564,7 +853,8 @@ class Report(Base):
         code, out, _ = self.cli("report", "--around", time.strftime("%H:%M"), "--hours", "1")
         path = out.strip()
         self.assertEqual(code, 0)
-        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        if not WINDOWS:  # there, the folder is the user's own
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
         with open(path) as f:
             self.assertIn("finished: exit code 0", f.read())
         self.assertEqual(self.cli("report", "--around", "25:99")[0], 2)
@@ -574,7 +864,7 @@ class Report(Base):
 
 
 class Readings(Base):
-    @unittest.skipUnless(sys.platform == "darwin", "Linux reports this itself")
+    @unittest.skipUnless(sys.platform == "darwin", "others report this themselves")
     def test_memory_in_use_by_apps_is_not_called_available(self):
         del self.env["HEAVY_FAKE_AVAIL"]
         s = self.status()
@@ -586,7 +876,7 @@ class Readings(Base):
         self.assertGreater(s["available_mb"], 0)
         self.assertLess(s["available_mb"], most)
 
-    @unittest.skipIf(sys.platform == "darwin", "needs Linux")
+    @unittest.skipUnless(sys.platform.startswith("linux"), "needs Linux")
     def test_linux_readings_match_the_system(self):
         del self.env["HEAVY_FAKE_AVAIL"]
         s = self.status()
@@ -600,18 +890,23 @@ class Readings(Base):
         self.assertLess(self.job(1)["peak"], 400)
 
     def test_work_handed_to_a_program_outside_the_job_is_counted(self):
-        for name, real in (("ollama", "/bin/sleep"), ("llama-server", "/usr/bin/awk")):
-            os.symlink(real, self.dir + "/" + name)
+        serve = [self.dir + "/llama-server", "BEGIN{for(i=0;i<3000000;i++)a[i]=i; system(\"sleep 20\")}"]
+        if COMPILED:
+            stand_in(self.dir + "/ollama", "sleep 40")
+            serve = [stand_in(self.dir + "/llama-server", "hold 200 20")]
+        else:
+            for name, real in (("ollama", "/bin/sleep"), ("llama-server", "/usr/bin/awk")):
+                os.symlink(real, self.dir + "/" + name)
         with open(self.dir + "/ask.sh", "w") as f:
             f.write("cd '%s'; ./ollama 40\n" % self.dir)  # hidden in a script, as agents often do
         self.start("run", "--", "bash", "ask.sh")
         self.state(1, "running")
         self.start("run", "--stays-open", "--", "sleep", "0.1")
-        server = subprocess.Popen([self.dir + "/llama-server", "BEGIN{for(i=0;i<3000000;i++)a[i]=i; system(\"sleep 20\")}"], start_new_session=True)
+        server = subprocess.Popen(serve, **OWN_GROUP)
         try:
             self.until(lambda: self.job(1)["peak"] > 100, "the helper's memory being counted", 35)
         finally:
-            os.killpg(server.pid, signal.SIGKILL)
+            end_group(server.pid)
             server.wait()
 
 
@@ -620,6 +915,8 @@ class StaysOpen(Base):
 
     def emulator(self):
         path = self.dir + "/emulator"
+        if COMPILED:
+            return stand_in(path, "sleep 60")
         with open(path, "w") as f:
             f.write("#!/bin/bash\nsleep 60\n")
         os.chmod(path, 0o755)
@@ -638,6 +935,7 @@ class StaysOpen(Base):
         self.state(1, "cancelled")
 
     def test_being_woken_when_it_starts(self):
+        self.env["HEAVY_PARK"] = "15"  # it must still be waiting when there is room
         self.memory(5)
         w = self.start("run", "--mem", "4G", "--", self.emulator())
         self.state(1, "queued")
@@ -676,7 +974,6 @@ class StaysOpen(Base):
         self.assertEqual(self.cli("run", "--", "true")[0], 0)
 
     def test_older_queue_is_upgraded(self):
-        import sqlite3
         self.assertEqual(self.cli("run", "--", "true")[0], 0)
         db = sqlite3.connect(self.dir + "/h/queue.db")
         db.execute("ALTER TABLE jobs DROP COLUMN service")
@@ -706,7 +1003,10 @@ class Requests(Base):
         for _ in range(3):
             self.assertEqual(self.cli("run", "--", "false")[0], 1)
         crash = ["run", "--", "bash", "-c", "kill -9 $$"]
-        self.assertEqual([self.cli(*crash)[0] for _ in range(3)], [137, 137, 4])
+        codes = [self.cli(*crash)[0] for _ in range(3)]
+        killed = codes[0] if WINDOWS else 137  # Git Bash has its own way to put a signal into a code
+        self.assertGreater(killed, 128)
+        self.assertEqual(codes, [killed, killed, 4])
 
     def test_cancel_running_and_ownership(self):
         w = self.start("run", "--", "sleep", "300")
@@ -904,10 +1204,20 @@ class Snapshot(Base):
         os.mkdir(self.dir + "/sessions")
         self.env["HEAVY_SESSIONS"] = self.dir + "/sessions"
 
-    def session(self, sid, name, script, started=None):
-        """A stand-in agent process, registered the way Claude Code does it."""
-        p = subprocess.Popen(["bash", "-c", script], cwd=self.dir, env=self.env, start_new_session=True)
-        self.addCleanup(lambda: (p.poll() is None and os.killpg(p.pid, signal.SIGKILL), p.wait()))
+    def session(self, sid, name, children=1, started=None):
+        """A stand-in agent process with programs under it, registered the way Claude Code does it."""
+        command = ["bash", "-c", "for ((i=0; i<%d; i++)); do sleep 90 & echo $! >> %s.pids; done; wait" % (children, sid)]
+        if COMPILED:
+            command = [compiled(), "--do", "children", sid + ".pids", str(children)]
+        p = subprocess.Popen(command, cwd=self.dir, env=self.env, **OWN_GROUP)
+
+        def end():
+            try:
+                end_group(p.pid)
+            except OSError:
+                pass  # a test ended it
+            p.wait()
+        self.addCleanup(end)
         with open("%s/sessions/%d.json" % (self.dir, p.pid), "w") as f:
             json.dump({"pid": p.pid, "sessionId": sid, "name": name, "cwd": "/x", "status": "busy",
                        "startedAt": (started or time.time()) * 1000}, f)
@@ -922,20 +1232,20 @@ class Snapshot(Base):
         return next((g for g in snap["groups"] if g["id"] == "session:" + sid), None)
 
     def test_many_children_belong_to_one_session(self):
-        self.session("abc", "Many", "for i in 1 2 3 4 5; do sleep 30 & done; wait")
+        self.session("abc", "Many", children=5)
         self.until(lambda: (self.group(self.snap(), "abc") or {}).get("count") == 6, "five children and the agent")
         g = self.group(self.snap(), "abc")
         self.assertEqual((g["name"], g["kind"], g["skipped_heavy"]), ("Many", "session", False))
 
     def test_stale_record_with_reused_pid_is_ignored(self):
-        self.session("old", "Old", "sleep 30; :", started=time.time() - 9999)
+        self.session("old", "Old", started=time.time() - 9999)
         self.assertIsNone(self.group(self.snap(), "old"))
 
     def test_detached_process_is_remembered(self):
-        p = self.session("det", "Detacher", "sleep 30 & echo $! > pid; sleep 30; :")
+        p = self.session("det", "Detacher", children=2)
         self.until(lambda: (self.group(self.snap("--record"), "det") or {}).get("count", 0) >= 3, "children seen")
-        with open(self.dir + "/pid") as f:
-            child = int(f.read())
+        with open(self.dir + "/det.pids") as f:
+            child = int(f.readline())
         p.kill()
         p.wait()
         g = self.group(self.snap("--record"), "det")
@@ -944,21 +1254,19 @@ class Snapshot(Base):
 
     def test_antigravity_beside_codex(self):
         """A code editor runs both agents, and the Antigravity app is open too. Each keeps its own name."""
-        source = "#include <unistd.h>\nint main(int c, char **v) { for (int i = 1; i < c; i++) if (!fork()) " \
-                 "{ execl(v[i], v[i], (char *)0); _exit(1); } sleep(60); }"
-        stand_in = self.dir + "/stand-in"
-        subprocess.run(["cc", "-x", "c", "-", "-o", stand_in], input=source, text=True, check=True)
         paths = [self.dir + "/" + n for n in ("rider", "antigravity", "codex", "antigravity-app", "language_server")]
-        for path in paths:
-            shutil.copy(stand_in, path)
         started = []
-        for args in (paths[:3], paths[3:]):
-            # Started by a process that ends at once, so they don't count as part of whoever runs the tests.
-            out = subprocess.run(["sh", "-c", '"$@" >/dev/null 2>&1 & echo $!', "sh"] + args, stdout=subprocess.PIPE,
-                                 text=True, start_new_session=True).stdout
-            started.append(int(out))
-            self.addCleanup(subprocess.run, "pkill -9 -P %d; kill -9 %d" % (started[-1], started[-1]), shell=True,
-                            stderr=subprocess.DEVNULL)
+        # Started by a process that ends at once, so they don't count as part of whoever runs the tests.
+        if COMPILED:
+            paths = [stand_in(path) for path in paths]
+            for args in (paths[:3], paths[3:]):
+                subprocess.run([compiled(), "--do", "launch", "pids", args[0], "--do", "programs"] + args[1:], cwd=self.dir, check=True, **OWN_GROUP)
+            with open(self.dir + "/pids") as f:
+                started = [int(pid) for pid in f]
+            for pid in started:
+                self.addCleanup(end_group, pid) if WINDOWS else self.addCleanup(subprocess.run, ["pkill", "-9", "-P", str(pid)])
+        else:
+            self.start_with_c(paths, started)
 
         def found():
             groups = self.snap()["groups"]
@@ -969,8 +1277,22 @@ class Snapshot(Base):
                 "antigravity-app": ("session", "Antigravity"), "language_server": ("session", "Antigravity")}
         self.until(lambda: found() == want, "each agent under its own name")
 
+    def start_with_c(self, paths, started):
+        source = "#include <unistd.h>\nint main(int c, char **v) { for (int i = 1; i < c; i++) if (!fork()) " \
+                 "{ execl(v[i], v[i], (char *)0); _exit(1); } sleep(60); }"
+        program = self.dir + "/stand-in"
+        subprocess.run(["cc", "-x", "c", "-", "-o", program], input=source, text=True, check=True)
+        for path in paths:
+            shutil.copy(program, path)
+        for args in (paths[:3], paths[3:]):
+            out = subprocess.run(["sh", "-c", '"$@" >/dev/null 2>&1 & echo $!', "sh"] + args, stdout=subprocess.PIPE,
+                                 text=True, start_new_session=True).stdout
+            started.append(int(out))
+            self.addCleanup(subprocess.run, "pkill -9 -P %d; kill -9 %d" % (started[-1], started[-1]), shell=True,
+                            stderr=subprocess.DEVNULL)
+
     def test_jobs_and_history(self):
-        self.session("sub", "Submitter", "sleep 60; :")
+        self.session("sub", "Submitter")
         self.start("run", "--name", "demo", "--", "sleep", "30", session="sub")
         self.state(1, "running")
         tagged = lambda s: [p["job"] for p in self.group(s, "sub")["processes"] if p["job"]]
@@ -1023,9 +1345,13 @@ class SimBase(Snapshot):
         with open(path, "w") as f:
             f.write(FAKE_SIMCTL)
         os.chmod(path, 0o755)
+        if WINDOWS:
+            with open(path + ".cmd", "w") as f:
+                f.write('@"%s" "%s" %%*\n' % (PYTHON.replace("/", "\\"), path))
+            path += ".cmd"
         self.env["HEAVY_SIMCTL"] = path
         for s in ("one", "two", "three"):
-            setattr(self, s, self.session(s, s.title(), "sleep 90; :"))
+            setattr(self, s, self.session(s, s.title()))
 
     def get(self, session, *args):
         code, out, err = self.cli("sim", "get", *args, session=session)
@@ -1298,7 +1624,7 @@ class SimNotes(SimBase):
 
     def test_session_that_ends_frees_its_simulator(self):
         self.get("one")
-        os.killpg(self.one.pid, signal.SIGKILL)
+        end_group(self.one.pid)
         self.one.wait()
         self.assertEqual(self.get("two")[0], "C")
         self.assertEqual(self.simlog(), ["boot C"])
@@ -1391,6 +1717,9 @@ class AndroidBase(SimBase):
         for folder in ("sdk/emulator", "sdk/platform-tools", "sdk/run", "avd"):
             os.makedirs(self.dir + "/" + folder)
         for path, text in (("emulator/emulator", FAKE_EMULATOR), ("emulator/qemu-system-fake", FAKE_QEMU), ("platform-tools/adb", FAKE_ADB)):
+            if COMPILED:
+                stand_in(self.sdk + "/" + path, {FAKE_EMULATOR: "emulator", FAKE_QEMU: "qemu", FAKE_ADB: "adb"}[text])
+                continue
             with open(self.sdk + "/" + path, "w") as f:
                 f.write(text)
             os.chmod(self.sdk + "/" + path, 0o755)
@@ -1412,22 +1741,19 @@ class AndroidBase(SimBase):
 
     def emulators(self):
         """Name -> pid of this test's pretend emulators."""
-        out = subprocess.run(["ps", "-axwwo", "pid=,args="], stdout=subprocess.PIPE, universal_newlines=True).stdout
-        return {m.group(2): int(m.group(1)) for m in
-                re.finditer(r"(?m)^ *(\d+) .*%s/emulator/qemu-system-fake .*?-avd (\S+)" % re.escape(self.sdk), out)}
+        its = re.compile(r'%s/emulator/qemu-system-fake(?:\.exe"?)? .*?-avd (\S+)' % re.escape(self.sdk))
+        found = ((its.search(slashes(line)), pid) for pid, (_, line, _) in programs().items())
+        return {m.group(1): pid for m, pid in found if m}
 
     def kill_emulators(self):
         for _ in range(3):  # one may just be starting
             for pid in self.emulators().values():
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                kill(pid)
             time.sleep(0.05)
 
     def user_opens(self, name):
-        p = subprocess.Popen([self.sdk + "/emulator/emulator", "-avd", name, "-port", "5554"], env=self.env, start_new_session=True,
-                             stdout=subprocess.DEVNULL)
+        p = subprocess.Popen([self.sdk + "/emulator/emulator" + EXE, "-avd", name, "-port", "5554"], env=self.env,
+                             stdout=subprocess.DEVNULL, **OWN_GROUP)
         self.addCleanup(lambda: (p.poll() is None and p.kill(), p.wait()))
         self.until(lambda: os.path.exists(self.sdk + "/run/emulator-5554"), "the user's emulator opening")
 
@@ -1509,7 +1835,7 @@ class AndroidSharing(AndroidBase):
             with open(path, "w") as f:
                 f.write(text.replace(self.dir + "/avd", self.dir + "/.android/avd"))
         del self.env["ANDROID_AVD_HOME"]
-        self.env["HOME"] = self.dir
+        self.home_at(self.dir)
         self.assertRegex(str(self.droid("one")[0]), "^emulator-")
 
 
@@ -1665,14 +1991,14 @@ class AndroidNotes(AndroidBase):
 class AndroidSessions(AndroidBase):
     def test_session_that_ends_frees_its_emulator(self):
         serial = self.droid("one")[0]
-        os.killpg(self.one.pid, signal.SIGKILL)
+        end_group(self.one.pid)
         self.one.wait()
         self.assertEqual(self.droid("two")[0], serial)
         self.assertEqual(self.opened(), ["Pixel_9"])
 
     def test_one_closed_outside_heavy_is_opened_again(self):
         self.droid("one")
-        os.kill(self.emulators()["Pixel_9"], signal.SIGKILL)
+        kill(self.emulators()["Pixel_9"])
         self.until(lambda: not self.emulators(), "it ending")
         self.assertRegex(str(self.droid("one")[0]), "^emulator-")
         self.assertEqual(self.opened(), ["Pixel_9", "Pixel_9"])
@@ -1686,7 +2012,7 @@ class AndroidSessions(AndroidBase):
         code, err = self.droid("two", "--device", "Pixel 9")
         self.assertEqual(code, 6, err)
         self.assertIn('starting up for "One"', err)
-        os.killpg(self.one.pid, signal.SIGKILL)
+        end_group(self.one.pid)
         self.one.wait()
         two = self.start("sim", "get", "--device", "Pixel 9", session="two")
         time.sleep(1.5)
@@ -1699,7 +2025,7 @@ class AndroidSessions(AndroidBase):
 
     def test_opened_again_by_the_user(self):
         serial = self.droid("one")[0]
-        os.kill(self.emulators()["Pixel_9"], signal.SIGKILL)
+        kill(self.emulators()["Pixel_9"])
         self.until(lambda: not self.emulators(), "it ending")
         self.user_opens("Pixel_9")
         for s in ("one", "two"):
@@ -1870,15 +2196,128 @@ class AndroidHook(AndroidBase):
         self.blocked("two", "to another session", "adb -s %s install a.apk" % mine)  # its app is still on it
 
 
+class WindowsInstall(Base):
+    """What installing on Windows adds, in a pretend home folder with a space in its name."""
+    windows = unittest.skipUnless(sys.platform == "win32", "only on Windows")
+
+    def setUp(self):
+        super().setUp()
+        self.home = os.path.join(self.dir, "Ann Lee")
+        self.env.update(HOME=self.home, USERPROFILE=self.home, TEMP=self.dir, TMP=self.dir)
+        for name in ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "COPILOT_HOME", "OPENCODE_CONFIG_DIR"]:
+            self.env.pop(name, None)
+        for folder in [".claude", ".codex", ".copilot", ".cursor", ".gemini/config"]:
+            os.makedirs(os.path.join(self.home, folder))
+        self.bin = os.path.join(self.home, ".local", "bin")
+        self.command = os.path.join(self.bin, "heavy.exe")
+
+    def bytes(self, name, new=None):
+        path = os.path.join(self.home, name)
+        if new is not None:
+            with open(path, "wb") as f:
+                f.write(new)
+        with open(path, "rb") as f:
+            return f.read()
+
+    def test_line_endings_and_byte_mark_stay(self):
+        mark = b"\xef\xbb\xbf"
+        rules = mark + b"# Mine\r\n\r\nBe brief.\r\n\r\n"
+        settings = mark + b'{\r\n  "zeta": "a",\r\n  "alpha": 1\r\n}\r\n'
+        self.bytes(".claude/CLAUDE.md", rules)
+        self.bytes(".claude/settings.json", settings)
+        self.assertEqual(self.cli("install")[0], 0)
+        now = self.bytes(".claude/CLAUDE.md"), self.bytes(".claude/settings.json")
+        self.assertTrue(now[0].startswith(rules))
+        for text in now:
+            self.assertIn(b"heavy", text)
+            self.assertEqual(text.count(mark), 1)
+            self.assertEqual(text.count(b"\n"), text.count(b"\r\n"))
+        self.cli("install")
+        self.assertEqual((self.bytes(".claude/CLAUDE.md"), self.bytes(".claude/settings.json")), now)
+        self.assertEqual(self.cli("uninstall", "--user-said-so")[0], 0)
+        self.assertEqual((self.bytes(".claude/CLAUDE.md"), self.bytes(".claude/settings.json")), (rules, settings))
+
+    @windows
+    def test_every_check_runs_in_the_shells_agents_use(self):
+        os.makedirs(self.bin)
+        self.bytes(".local/bin/gemini.cmd", b"")  # or its folder would count as Antigravity's alone
+        self.cli("install")
+        def hook(name, root, event):
+            return json.loads(self.bytes(name))[root][event][0]["hooks"][0]
+        claude = hook(".claude/settings.json", "hooks", "PreToolUse")
+        codex = hook(".codex/hooks.json", "hooks", "PreToolUse")["command"]
+        cursor = json.loads(self.bytes(".cursor/hooks.json"))["hooks"]["preToolUse"][0]["command"]
+        gemini = hook(".gemini/settings.json", "hooks", "BeforeTool")["command"]
+        antigravity = hook(".gemini/config/hooks.json", "heavy", "PreToolUse")["command"]
+        copilot = json.loads(self.bytes(".copilot/hooks/heavy.json"))["hooks"]["preToolUse"][0]["powershell"]
+        powershell = lambda command: ["powershell", "-NoProfile", "-NonInteractive", "-Command", command]
+        cmd = lambda command: 'cmd /d /c "%s"' % command
+        runs = {"claude": [[claude["command"]] + claude["args"]], "copilot": [powershell(copilot)], "antigravity": [cmd(antigravity)]}
+        for agent, command in [("codex", codex), ("cursor", cursor), ("gemini", gemini)]:
+            runs[agent] = [powershell(command), cmd(command)]
+        payloads = Agents.payloads(self, "docker build .")
+        payloads["claude"] = payloads["codex"]
+        def answers(agent):
+            for run in runs[agent]:
+                p = subprocess.run(run, input=json.dumps(payloads[agent]), env=self.env, cwd=self.home + "/.gemini/config",
+                                   stdout=subprocess.PIPE, universal_newlines=True, timeout=180)  # PowerShell can take a minute on GitHub
+                yield p.returncode, p.stdout.strip()
+        for agent in runs:
+            for code, out in answers(agent):
+                self.assertEqual(code, 0, agent)
+                self.assertIn("heavy run --mem", out, agent)
+                json.loads(out)
+        os.remove(self.command)
+        self.assertEqual(list(answers("copilot")), [(0, "")])  # it would refuse every command
+        self.assertEqual(list(answers("antigravity")), [(0, "{}")])
+
+    @windows
+    def test_installs_over_a_running_command(self):
+        self.cli("install")
+        p = subprocess.Popen([self.command, "run", "--mem", "1G", "--", sys.executable, "-c", "import time; time.sleep(5)"], env=self.env,
+                             cwd=self.dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+        self.procs.append(p)
+        self.state(1, "running")
+        code, _, err = self.cli("install")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(os.listdir(self.bin)), 2)  # the old one still runs
+        self.assertEqual(p.wait(timeout=30), 0)
+        self.cli("install")
+        self.assertEqual(os.listdir(self.bin), ["heavy.exe"])
+
+    @windows
+    def test_the_installed_command_removes_itself(self):
+        self.cli("install")
+        p = subprocess.run([self.command, "uninstall", "--user-said-so"], env=self.env, cwd=self.dir, timeout=60)
+        self.assertEqual(p.returncode, 0)
+        self.assertEqual(os.listdir(self.bin), [])
+
+    @windows
+    def test_says_how_to_add_it_to_the_path(self):
+        self.assertIn("OpenSubKey", self.cli("install")[2])
+        self.env["PATH"] = self.env.get("PATH", "") + ";" + self.bin + "\\"
+        self.assertNotIn("OpenSubKey", self.cli("install")[2])
+
+    @windows
+    def test_rules_fit_windows(self):
+        self.cli("install")
+        rules = self.bytes(".claude/CLAUDE.md").decode()
+        self.assertIn("$env:ANDROID_SERIAL=", rules)
+        self.assertIn("this computer", rules)
+        for word in ["Xcode", "this Mac", "iPhone", "UDID"]:
+            self.assertNotIn(word, rules)
+        self.assertIn("PowerShell", json.loads(self.bytes(".claude/settings.json"))["hooks"]["PreToolUse"][0]["matcher"])
+
+
 class InBackground(Base):
     """Agents such as Codex end whatever a command leaves running."""
     def ended_by_tool(self, *args):
         """Run a command, then end its whole process group, as Codex does."""
-        p = self.start(*args, session="", start_new_session=True)
+        p = self.start(*args, session="", **OWN_GROUP)
         _, err = p.communicate(timeout=20)
         try:
-            os.killpg(p.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
+            os.kill(p.pid, signal.CTRL_BREAK_EVENT) if WINDOWS else os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
             pass
         return p.returncode, err
 
@@ -1927,6 +2366,160 @@ class InBackground(Base):
         self.until(lambda: os.path.exists(self.log), "the job")
 
 
+@unittest.skipUnless(WINDOWS, "needs Windows")
+class WindowsBasics(SimBase):
+    """What works differently there, or not at all without special care."""
+    knobs = {"HEAVY_LINGER_MB": "0.1"}
+
+    def pids(self, name, count):
+        """The numbers that programs wrote down as they started."""
+        found = []
+
+        def all_there():
+            if os.path.exists(self.dir + "/" + name):
+                with open(self.dir + "/" + name) as f:
+                    found[:] = [int(pid) for pid in f]
+            return len(found) == count
+        self.until(all_there, "%d programs starting" % count)
+        return found
+
+    def leave_behind(self, *chain):
+        """Run a chain to its end. What it leaves keeps its output open, as anywhere, so that goes into a file."""
+        with open(self.dir + "/said", "w") as f:
+            p = subprocess.Popen([HEAVY, "run", "--mem", "1G", "--", compiled(), "--do", "chain", "chain", *chain], env=self.env,
+                                 cwd=self.dir, stdout=f, stderr=f, **OWN_GROUP)
+            self.procs.append(p)
+            code = p.wait(timeout=60)
+        with open(self.dir + "/said") as f:
+            return code, f.read()
+
+    def test_memory_readings_match_the_system(self):
+        del self.env["HEAVY_FAKE_AVAIL"]
+
+        class Status(ctypes.Structure):
+            _fields_ = [("size", _u32), ("load", _u32)] + [(n, ctypes.c_uint64) for n in ("total", "free", "commit", "commit_free", "a", "b", "c")]
+        m = Status(size=ctypes.sizeof(Status))
+        self.assertTrue(_kernel.GlobalMemoryStatusEx(ctypes.byref(m)))
+        for s in (self.status(), self.snap()):
+            self.assertAlmostEqual(s["total_mb"], m.total / 2 ** 20, delta=1)
+            self.assertGreater(s["available_mb"], min(m.free, m.commit_free) / 2 ** 20 - 1500)
+            self.assertLess(s["available_mb"], m.free / 2 ** 20 + 1500)
+            self.assertIn(s["pressure"], (1, 2, 4))
+
+    def test_a_job_is_measured_and_shown(self):
+        self.start("run", "--name", "holder", "--", stand_in(self.dir + "/holder"), "--do", "hold", "300", "6", session="one")
+        self.until(lambda: (self.job(1) or {}).get("peak", 0) > 280, "its memory being counted")
+        self.assertLess(self.job(1)["peak"], 400)
+        mine = self.group(self.snap(), "one")
+        [p] = [p for p in mine["processes"] if p["job"] == 1 and p["mb"] > 280]
+        self.assertEqual(p["name"], "holder")
+        self.assertLess(sum(g["mb"] for g in self.snap()["groups"]), 2 * self.snap()["total_mb"] + 64 * 1024)
+        self.assertFalse([p["name"] for g in self.snap()["groups"] for p in g["processes"] if "\\" in p["name"] or p["name"].endswith(".exe")])
+
+    def test_exit_codes(self):
+        for code in (0, 1, 7, 255, 1000, 0xC0000005):
+            self.assertEqual(self.cli("run", "--again", "--", compiled(), "--do", "exit", str(code))[0], code)
+        crash = ["run", "--", compiled(), "--do", "exit", str(0xC0000409)]
+        self.assertEqual([self.cli(*crash)[0] for _ in range(3)], [0xC0000409, 0xC0000409, 4])
+
+    def test_everything_below_a_job_is_counted_and_stopped(self):
+        w = self.start("run", "--mem", "1G", "--", compiled(), "--do", "chain", "chain", "3", "150", "90", "90")
+        pids = self.pids("chain", 4)
+        self.until(lambda: self.job(1)["peak"] > 150, "the last one's memory being counted")
+        self.assertEqual(self.cli("cancel", "1")[0], 0)
+        self.assertEqual(w.wait(timeout=30), 130)
+        self.assertEqual([pid for pid in pids if alive(pid)], [])
+
+    def test_leftovers_are_found_when_those_between_have_ended(self):
+        """Windows only remembers who started a program for as long as you look from above."""
+        code, err = self.leave_behind("3", "150", "3", "0")
+        self.assertEqual(code, 0, err)
+        last = self.pids("chain", 4)[-1]
+        self.assertIn("left processes", err)
+        self.assertIn(" %d" % last, err)
+        self.assertGreater(self.job(1)["peak"], 150)
+        self.assertEqual(self.job(1)["state"], "lingering")
+        self.assertEqual(self.cli("cancel", "1")[0], 0)
+        self.assertFalse(alive(last))
+
+    def test_leftovers_are_found_when_a_job_ends_at_once(self):
+        code, err = self.leave_behind("2", "1", "0", "0")
+        self.assertEqual(code, 0, err)
+        last = self.pids("chain", 3)[-1]
+        self.assertEqual(self.job(1)["state"], "lingering", err)
+        self.assertEqual(self.cli("cancel", "1")[0], 0)
+        self.assertFalse(alive(last))
+
+    def test_helpers_do_not_hold_the_output_open(self):
+        mine = self.dir + "/heavy.exe"  # so its helper can be told from those of other tests
+        shutil.copy(HEAVY, mine)
+        helper = lambda: [line for _, line, _ in programs().values() if self.dir in slashes(line) and line.endswith("sim tidy")]
+        for args in (["sim", "get"], ["run", "--background", "--", "sleep", "20"]):
+            p = subprocess.Popen([mine] + args, env=dict(self.env, CLAUDE_CODE_SESSION_ID="one"), cwd=self.dir,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, **OWN_GROUP)
+            self.procs.append(p)
+            p.wait(timeout=30)
+            ended = time.monotonic()
+            out = p.communicate(timeout=15)
+            self.assertLess(time.monotonic() - ended, 3, args)
+            self.assertEqual(p.returncode, 0, out)
+            self.assertTrue(helper(), "its helper must still be there, or this shows nothing")
+        self.state(1, "running")
+
+    SCRIPTS = {"tool.cmd": "@echo off\r\necho got %~1\r\nexit /b 7\r\n", "tool.bat": "@echo off\r\necho got %~1\r\nexit /b 7\r\n",
+               "tool.ps1": "Write-Output \"got $($args[0])\"\r\nexit 7\r\n",
+               "tool.sh": "#!/bin/sh\necho \"got $1\"\nexit 7\n", "script": "#!/usr/bin/env bash\necho \"got $1\"\nexit 7\n",
+               "tool": "#!/bin/sh\necho \"got $1\"\nexit 7\n"}
+
+    def scripts(self, folder):
+        os.makedirs(folder)
+        for name, text in self.SCRIPTS.items():
+            with open(folder + "/" + name, "w", newline="") as f:
+                f.write(text)
+
+    def test_scripts_start(self):
+        for folder in (self.dir + "/plain", self.dir + "/with some spaces"):
+            self.scripts(folder)
+            for name in self.SCRIPTS:
+                for path in (folder + "/" + name, (folder + "/" + name).replace("/", "\\")):
+                    code, out, err = self.cli("run", "--again", "--", path, "two words")
+                    self.assertEqual((code, out.strip()), (7, "got two words"), (path, err))
+
+    def test_scripts_on_the_path_start_by_name(self):
+        """As with npm: a shell script, and the one for Windows beside it."""
+        self.scripts(self.dir + "/some bin")
+        self.env["PATH"] = self.dir.replace("/", "\\") + "\\some bin;" + self.env["PATH"]
+        code, out, err = self.cli("run", "--", "tool", "two words")
+        self.assertEqual((code, out.strip()), (7, "got two words"), err)
+
+    def test_bash_is_the_one_from_git(self):
+        root = os.environ["SystemRoot"]
+        self.env["PATH"] = "%s\\System32;%s" % (root, root)  # where Linux's would be found
+        code, out, err = self.cli("run", "--", "bash", "-c", "echo $OSTYPE; sleep 0.1 && exit 5")
+        self.assertEqual(code, 5, err)
+        self.assertIn(out.strip(), ("msys", "cygwin"))  # older and newer Git; Linux's says linux-gnu
+
+    def test_arguments_arrive_as_given(self):
+        given = ["a b", 'say "hi"', "C:\\some dir\\", "", "100%", "a&b|c", "^", "*.py", "caf\u00e9 \u6587"]
+        show = "import json, sys; print(json.dumps(sys.argv[1:]))"
+        self.assertEqual(json.loads(self.cli("run", "--", PYTHON, "-c", show, *given)[1]), given)
+
+    def test_folders_with_spaces_and_other_alphabets(self):
+        for name in ("with some spaces", "\u00dcn\u00efc\u00f6de \u6587\u4ef6 \u0444"):
+            folder, home = self.dir + "/" + name, self.dir
+            os.makedirs(folder)
+            self.env["HEAVY_HOME"] = folder + "/h"
+            self.dir = folder
+            try:
+                code, out, err = self.cli("run", "--name", name, "--", stand_in(folder + "/" + name), "--do", "exit", "3")
+                self.assertEqual(code, 3, err)
+                self.assertEqual(self.cli("run", "--", "bash", "-c", "echo \"$1\" > \"$1.txt\"; cat *.txt", "x", name)[:2], (0, name + "\n"))
+                self.assertEqual((self.job(1)["name"], slashes(self.job(1)["cwd"])), (name, folder))
+                self.assertIn(name, self.cli("status")[1])
+            finally:
+                self.dir = home
+
+
 class Agents(Base):
     """Setting up every agent, in a pretend home folder."""
     FOLDERS = {".claude": "CLAUDE.md", ".codex": "AGENTS.md", ".copilot": "copilot-instructions.md",
@@ -1936,21 +2529,23 @@ class Agents(Base):
 
     def setUp(self):
         super().setUp()
-        self.home = self.dir + "/home"
-        self.env["HOME"] = self.home
+        self.home_at(self.dir + "/home")
         for name in ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "COPILOT_HOME", "OPENCODE_CONFIG_DIR"]:
             self.env.pop(name, None)
         for folder in self.FOLDERS:
             os.makedirs(self.home + "/" + folder)
         self.opencode("opencode v2.2.5")
-        shutil.copy(self.dir + "/bin/opencode", self.dir + "/bin/gemini")
+        shutil.copy(self.dir + "/bin/opencode" + self.CMD, self.dir + "/bin/gemini" + self.CMD)
+
+    CMD = ".cmd" if WINDOWS else ""  # the kind npm puts there
 
     def opencode(self, version):
         os.makedirs(self.dir + "/bin", exist_ok=True)
-        with open(self.dir + "/bin/opencode", "w") as f:
-            f.write("#!/bin/sh\necho %s\n" % version)
-        os.chmod(self.dir + "/bin/opencode", 0o755)
-        self.env["PATH"] = self.dir + "/bin:/usr/bin:/bin"
+        with open(self.dir + "/bin/opencode" + self.CMD, "w") as f:
+            f.write(("@echo %s\n" if WINDOWS else "#!/bin/sh\necho %s\n") % version)
+        os.chmod(self.dir + "/bin/opencode" + self.CMD, 0o755)
+        system = [TOOLS, os.environ["SystemRoot"] + "/System32"] if WINDOWS else ["/usr/bin", "/bin"]
+        self.env["PATH"] = os.pathsep.join([self.dir + "/bin"] + system)
 
     def put(self, name, text):
         with open(self.home + "/" + name, "w") as f:
@@ -1964,7 +2559,7 @@ class Agents(Base):
                 for n in names:
                     path = os.path.join(at, n)
                     with open(path) as f:
-                        out[os.path.relpath(path, self.home)] = f.read()
+                        out[slashes(os.path.relpath(path, self.home))] = f.read()
         return out
 
     def test_every_agent_is_set_up_and_put_back(self):
@@ -2044,12 +2639,12 @@ class Agents(Base):
         self.assertIn("Heavy is the resource manager", self.files()[".gemini/GEMINI.md"])
         self.cli("agents", "off", "antigravity", "--user-said-so")
         self.assertNotIn(".gemini/GEMINI.md", self.files())
-        os.remove(self.dir + "/bin/gemini")
+        os.remove(self.dir + "/bin/gemini" + self.CMD)
         self.assertNotIn("gemini", self.agents())  # only Antigravity's folder is left to go by
 
     def test_antigravity_in_the_terminal_only(self):
         shutil.rmtree(self.home + "/.gemini")
-        os.remove(self.dir + "/bin/gemini")
+        os.remove(self.dir + "/bin/gemini" + self.CMD)
         self.assertNotIn("antigravity", self.agents())
         os.makedirs(self.home + "/.gemini/antigravity-cli")
         self.assertNotIn("gemini", self.agents())
@@ -2061,7 +2656,7 @@ class Agents(Base):
         self.cli("agents", "off", "antigravity", "--user-said-so")
         self.assertFalse([k for k in self.files() if "gemini" in k])
         shutil.rmtree(self.home + "/.gemini")
-        shutil.copy(self.dir + "/bin/opencode", self.dir + "/bin/agy")  # installed, never opened
+        shutil.copy(self.dir + "/bin/opencode" + self.CMD, self.dir + "/bin/agy" + self.CMD)  # installed, never opened
         self.assertEqual(self.cli("agents", "on", "antigravity", "--user-said-so")[0], 0)
         self.assertIn("antigravity", self.on())
 
@@ -2169,18 +2764,18 @@ class Agents(Base):
         with open(self.home + "/.gemini/config/hooks.json") as f:
             command = json.load(f)["heavy"]["PreToolUse"][0]["hooks"][0]["command"]
         def answer():
-            p = subprocess.run(["/bin/sh", "-c", command], input=json.dumps(self.payloads("xcodebuild test")["antigravity"]),
-                               env=self.env, stdout=subprocess.PIPE, universal_newlines=True, timeout=30)
+            p = subprocess.run('cmd /d /c "%s"' % command if WINDOWS else SHELL + [command],
+                               input=json.dumps(self.payloads("xcodebuild test")["antigravity"]), env=self.env, cwd=self.home + "/.gemini/config", stdout=subprocess.PIPE, universal_newlines=True, timeout=30)
             return json.loads(p.stdout)
         self.assertEqual(answer()["decision"], "deny")
         self.cli("off", "--user-said-so")
         self.assertEqual(answer(), allow)
-        os.rename(self.home + "/.local/bin/heavy", self.home + "/gone")
-        self.assertEqual(answer(), allow)
+        os.rename(self.home + "/.local/bin/heavy" + EXE, self.home + "/gone")
+        self.assertEqual(answer(), {} if WINDOWS else allow)
 
     def test_a_session_keeps_its_name_between_commands(self):
         env = {k: v for k, v in self.env.items() if "SESSION" not in k}
-        run = lambda: subprocess.run(["/bin/sh", "-c", "'%s' run --again --mem 1G -- true; exit $?" % HEAVY], env=env, cwd=self.dir, timeout=30,
+        run = lambda: subprocess.run(SHELL + ["'%s' run --again --mem 1G -- true; exit $?" % HEAVY], env=env, cwd=self.dir, timeout=30,
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
         self.assertEqual([run(), run()], [0, 0])
         db = sqlite3.connect(self.dir + "/h/queue.db")
@@ -2190,10 +2785,92 @@ class Agents(Base):
         self.assertEqual(len(set(names)), 1, names)
 
 
+class PowerShellHook(AndroidBase):
+    def ask(self, command, session="one", background=True, tool="PowerShell"):
+        p = subprocess.run(HOOK, input=json.dumps({"tool_name": tool, "session_id": session, "tool_input": {
+            "command": command, "run_in_background": background}}), env=self.env, stdout=subprocess.PIPE, text=True)
+        self.assertEqual(p.returncode, 0)
+        return json.loads(p.stdout)["hookSpecificOutput"]["permissionDecisionReason"] if p.stdout else None
+
+    def blocked(self, why, *commands, **more):
+        for c in commands:
+            self.assertIn(why, self.ask(c, **more) or "(allowed)", c)
+
+    def allowed(self, *commands, **more):
+        for c in commands:
+            self.assertIsNone(self.ask(c, **more), c)
+
+    def test_heavy_commands(self):
+        self.blocked("resource manager", r".\gradlew assembleDebug", r"cd C:\x; .\gradlew.bat build", r"C:\x\GRADLEW.BAT build",
+                     r"& 'C:\Program Files\Unity\Editor\Unity.exe' -batchmode", r'& "C:\a b\gradlew.bat" build', r". .\gradlew build",
+                     r"$env:A = 'x'; gradle build", r"$log = .\gradlew build 2>&1", r"$log=& '.\gradlew.bat' build", "docker.exe build -t x .",
+                     "ollama run llama3", "docker `\n  build .", "docker `\r\n  build .", "echo hi && gradle build", "x || gradle build",
+                     "if (Test-Path x) { gradle build } else { ls }", "1..2 | ForEach-Object { docker build . }", "(gradle build)",
+                     "ls # it's fine\ngradle build", "<# don't #> gradle build", "$t = @'\nit's\n'@\ngradle build",
+                     r"msbuild app.sln /m", r"& 'C:\VS\MSBuild.exe' a.sln /verbosity:minimal", "devenv a.sln /Build Release", r"devenv.com a.sln /rebuild",
+                     r"C:\UE\RunUAT.bat BuildCookRun", r"C:\UE\UnrealEditor-Cmd.exe a.uproject", r"py -3 C:\x\train_model.py")
+
+    def test_commands_inside_commands(self):
+        self.blocked("resource manager", "Start-Process gradle -ArgumentList 'build','-x' -Wait",
+                     r"Start-Process -FilePath .\gradlew.bat -WorkingDirectory C:\x -ArgumentList 'build --info'",
+                     "start docker -Args 'build .' -NoNewWindow", 'powershell -Command "cd x; gradle build"', "pwsh -c 'gradle build'",
+                     "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command gradle build", "pwsh -c { gradle build }",
+                     r"""powershell "& 'C:\a b\gradlew.bat' build" """, "cmd /c gradlew.bat build", 'cmd.exe /d /c "cd x && gradlew build"',
+                     "cmd /c 'cd x & \"C:\\a b\\gradlew.bat\" build'", "iex 'gradle build'", "bash -c 'gradle build'",
+                     "Start-Process powershell -ArgumentList '-Command \"cd x; gradle build\"'")
+
+    def test_ordinary_commands(self):
+        self.allowed("Get-ChildItem", "git commit -m 'run gradle build; docker build .'", 'Write-Output "gradle build"', "'gradle build'",
+                     "$x = 'gradle build'", '$x = "a `"b`"; gradle build"', "'it''s; gradle build'", '"say ""x""; gradle build"',
+                     "# gradle build", "<# a\ngradle build\n#> ls", "@'\ngradle build\n'@ | Out-File a.txt", '@"\ngradle build\n"@ | Set-Content a',
+                     "$h = @{ gradle = 'build'; docker = 'build' }", "Select-String gradle build.txt", r".\gradlew --stop", "docker ps",
+                     "gradle.bat --version", "msbuild -version", "devenv a.sln", "dotnet build", "powershell -File x.ps1", "cmd /c dir",
+                     "Start-Process notepad", "Start-Process", "powershell", "cmd", "heavy status", "git show stash@{0}", "${env:X} = 'gradle build'")
+
+    def test_what_it_cannot_read_is_allowed(self):
+        self.allowed("gradle build 'open", 'gradle build "open', "gradle build <# open", "gradle build; @'\nopen", "gradle build ${open", '"`', "`", "&",
+                     "", ". ", "= =", "@'", "{}{}()")
+
+    def test_a_byte_order_mark_is_ignored(self):  # Cursor sends one on Windows
+        call = "\ufeff" + json.dumps({"tool_name": "PowerShell", "tool_input": {"command": "gradle build"}})
+        self.assertIn("deny", subprocess.run(HOOK, input=call, env=self.env, stdout=subprocess.PIPE, text=True).stdout)
+
+    def test_messages_suit_the_shell(self):
+        shell = "powershell" if sys.platform == "win32" else "pwsh"
+        self.blocked("heavy run -- %s -NoProfile -Command '...'" % shell, "gradle build", "bash -c 'gradle build'")
+        self.blocked("heavy run -- bash -c '...'", "gradle build", tool="Bash")
+        job = r"heavy.exe run --mem 8G -- powershell -NoProfile -Command 'cd x; .\gradlew build'"
+        self.allowed(job)
+        self.blocked("run_in_background", job, r"& 'C:\x\heavy.exe' run -- gradle build", background=False)
+
+    @unittest.skipIf(sys.platform == "win32", "Git's bash starts Windows programs too, so there these names count")
+    def test_sh_is_unchanged(self):
+        self.allowed(r"'C:\x\gradlew.bat' build", "gradlew.bat build", "GRADLE build", "pwsh -c 'gradle build'", tool="Bash")
+
+    def test_emulators(self):
+        self.blocked("heavy sim get --device Pixel_9", r"& 'C:\sdk\emulator\emulator.exe' -avd Pixel_9", "Start-Process emulator -ArgumentList '-avd','Pixel_9'")
+        self.blocked("every session's emulator", "Stop-Process -Name qemu-system* -Force", "taskkill /F /IM qemu-system-x86_64.exe", "kill -Name emulator",
+                     "Get-Process qemu-system* | Stop-Process", "heavy run -- taskkill /IM qemu-system-x86_64.exe")
+        self.blocked("ask the user before stopping it", "adb.exe kill-server", "heavy run -- powershell -Command 'adb kill-server'")
+        self.allowed("Stop-Process -Name node", "Stop-Process -Id 5", "Get-Process node | Stop-Process", "taskkill /IM node.exe")
+
+    def test_another_sessions_emulator(self):
+        unclear = ["adb install a.apk", r"& 'C:\sdk\adb.exe' install a.apk", r"heavy run -- .\gradlew.bat connectedAndroidTest"]
+        self.allowed(*unclear, session="two")
+        mine = self.droid("one")[0]
+        self.allowed(*unclear)
+        self.blocked("$env:ANDROID_SERIAL='<serial>';", *unclear, session="two")
+        self.allowed("Get-Content %s.log" % mine, "heavy sim done " + mine, session="two")
+        theirs = ["$env:ANDROID_SERIAL='%s'; adb install a.apk", '$Env:android_serial = "%s"; heavy run -- .\\gradlew connectedAndroidTest',
+                  "adb -s %s install a.apk", "$s = '%s'; adb -s $s install a.apk"]
+        self.blocked("to another session", *[c % mine for c in theirs], session="two")
+        self.allowed(*[c % mine for c in theirs])
+
+
 class Hook(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="heavytest")
-        self.addCleanup(shutil.rmtree, self.dir)
+        self.addCleanup(remove_folder, self.dir)
 
     def check(self, command, background):
         """The reason the real hook program gives for blocking, or None."""

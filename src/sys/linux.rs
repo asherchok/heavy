@@ -1,5 +1,4 @@
-use super::unix::Helper;
-use super::{Memory, Proc, Procs};
+use super::{Helper, Memory, Proc, Procs};
 use std::collections::HashMap;
 use std::fs::read_to_string;
 use std::io;
