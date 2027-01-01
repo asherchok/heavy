@@ -4,8 +4,9 @@
     <OutputType>Exe</OutputType>
     <TargetFramework>net10.0</TargetFramework>
     <AssemblyName>heavy</AssemblyName>
-    <SelfContained>false</SelfContained>
-    <PublishSingleFile>true</PublishSingleFile>
+    <!-- One file that needs nothing, also beside the app's own copy of .NET. -->
+    <PublishAot>true</PublishAot>
+    <InvariantGlobalization>true</InvariantGlobalization>
     <DebugType>none</DebugType>
   </PropertyGroup>
 </Project>

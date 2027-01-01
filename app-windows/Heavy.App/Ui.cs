@@ -86,7 +86,7 @@ public partial class RowControl : UserControl
 public sealed partial class TilePanel : Panel
 {
     private const double Gap = 12;
-    public double LeastWidth { get; set; } = 150;
+    public double LeastWidth { get; set; } = 132;
 
     private int Columns(double width)
     {
@@ -94,7 +94,8 @@ public sealed partial class TilePanel : Panel
         if (double.IsInfinity(width)) return count;
         // Larger text needs wider tiles.
         var least = LeastWidth * (XamlRoot is null ? 1 : new Windows.UI.ViewManagement.UISettings().TextScaleFactor);
-        return Math.Clamp((int)((width + Gap) / (least + Gap)), Math.Min(count, width > 260 ? 2 : 1), count);
+        var fit = Math.Clamp((int)((width + Gap) / (least + Gap)), Math.Min(count, width > 260 ? 2 : 1), count);
+        return fit > 2 && count % fit == 1 ? fit - 1 : fit; // not one alone on the last line
     }
 
     protected override Size MeasureOverride(Size space)
@@ -125,6 +126,7 @@ public sealed partial class TilePanel : Panel
 public sealed partial class FlowPanel : Panel
 {
     public double Gap { get; set; } = 8;
+    public double LineGap { get; set; } = 8;
 
     private Size Place(double width, bool arrange)
     {
@@ -133,7 +135,7 @@ public sealed partial class FlowPanel : Panel
         {
             var size = c.DesiredSize;
             if (size.Width == 0) continue;
-            if (x > 0 && x + size.Width > width + 0.5) (x, y, line) = (0, y + line + Gap, 0);
+            if (x > 0 && x + size.Width > width + 0.5) (x, y, line) = (0, y + line + LineGap, 0);
             if (arrange) c.Arrange(new(x, y, Math.Min(size.Width, width), size.Height));
             x += size.Width + Gap;
             (line, widest) = (Math.Max(line, size.Height), Math.Max(widest, x - Gap));

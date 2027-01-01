@@ -103,7 +103,6 @@ public sealed partial class AgentRow : UserControl, IRow<Agent>
     private readonly TextBlock name = Ui.Text("", "Plain"), about = Ui.Text("", "Dim");
     private readonly ToggleSwitch power = new() { MinWidth = 0, OnContent = "", OffContent = "", VerticalAlignment = VerticalAlignment.Center };
     private Agent? shown;
-    private bool following;
 
     public AgentRow(Action<Agent, bool> change)
     {
@@ -112,7 +111,7 @@ public sealed partial class AgentRow : UserControl, IRow<Agent>
         Grid.SetColumn(power, 1);
         line.Children.Add(power);
         Content = new Border { Style = (Style)Application.Current.Resources["Card"], Padding = new(16, 12, 16, 12), Child = line };
-        power.Toggled += (_, _) => { if (!following && shown is not null) change(shown, power.IsOn); };
+        power.Toggled += (_, _) => { if (shown is not null && power.IsOn != shown.On) change(shown, power.IsOn); };
     }
 
     public bool IsFor(Agent item) => item.Key == shown?.Key;
@@ -125,9 +124,7 @@ public sealed partial class AgentRow : UserControl, IRow<Agent>
         about.Visibility = Ui.When(about.Text.Length > 0);
         AutomationProperties.SetName(power, item.Name);
         AutomationProperties.SetHelpText(power, about.Text);
-        following = true; // matching Heavy isn't the user pressing it
-        power.IsOn = item.On;
-        following = false;
+        power.IsOn = item.On; // `shown` already says the same, so this doesn't count as the user pressing it
     }
 
     /// <summary>An agent with a problem can only be turned off.</summary>

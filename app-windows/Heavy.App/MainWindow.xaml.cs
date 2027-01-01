@@ -13,7 +13,6 @@ public sealed partial class MainWindow : Window
     private readonly Monitor monitor = App.Current.Monitor;
     private readonly nint handle;
     private string chosen = "overview";
-    private bool following;
 
     public MainWindow()
     {
@@ -24,7 +23,7 @@ public sealed partial class MainWindow : Window
         AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "Assets", "Heavy.ico"));
         AppWindow.TitleBar.PreferredTheme = TitleBarTheme.UseDefaultAppMode;
         // Windows 10 has no Mica, and a window without a background there would be black.
-        if (MicaController.IsSupported()) SystemBackdrop = new MicaBackdrop();
+        if (MicaController.IsSupported() && Environment.GetEnvironmentVariable("HEAVY_APP_PLAIN") is null) SystemBackdrop = new MicaBackdrop();
         else Root.Background = (Brush)Application.Current.Resources["ApplicationPageBackgroundThemeBrush"];
         SetSize();
         AppWindow.Closing += (_, e) =>
@@ -101,7 +100,7 @@ public sealed partial class MainWindow : Window
         var on = monitor.Snapshot.Enabled;
         Power.Visibility = Ui.When(!monitor.IsMissing);
         Power.IsEnabled = monitor.IsReady && !turning;
-        if (!turning) SetPower(on);
+        if (!turning) Power.IsOn = on;
         Cat.Opacity = on || !monitor.Loaded ? 1 : 0.35;
         Mismatch.Visibility = Ui.When(monitor.OtherVersion is not null && !monitor.CanUpdateCommand);
         Mismatch.Text = $"The heavy command is {monitor.OtherVersion}. Install Heavy again so they match.";
@@ -111,17 +110,10 @@ public sealed partial class MainWindow : Window
 
     private bool turning;
 
-    /// <summary>Moving the switch to match Heavy must not count as the user pressing it.</summary>
-    private void SetPower(bool on)
-    {
-        following = true;
-        Power.IsOn = on;
-        following = false;
-    }
-
     private async void PowerPressed(object sender, RoutedEventArgs e)
     {
-        if (following || turning) return;
+        // It also fires when the window loads and when it follows Heavy; only the user makes it differ from Heavy.
+        if (turning || !monitor.IsReady || Power.IsOn == monitor.Snapshot.Enabled) return;
         turning = true;
         Power.IsEnabled = false;
         await monitor.Turn(Power.IsOn);

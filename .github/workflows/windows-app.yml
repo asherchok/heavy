@@ -59,8 +59,11 @@ jobs:
         with: { name: 'windows-app-${{ matrix.arch }}', path: packed }
       - uses: actions/download-artifact@v8
         with: { name: 'pretend-${{ matrix.arch }}', path: pretend }
-      - uses: actions/setup-dotnet@v5 # for the pretend command; the app brings its own
-        with: { dotnet-version: 10.0.x }
+      - name: Keep crash dumps
+        run: |
+          $key = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\heavy-app.exe'
+          New-Item $key -Force | Out-Null
+          Set-ItemProperty $key DumpFolder "$env:GITHUB_WORKSPACE\dumps"; Set-ItemProperty $key DumpType 2 -Type DWord
       - name: Open every screen and press the buttons
         run: |
           Expand-Archive packed/*.zip unpacked
@@ -68,3 +71,9 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with: { name: 'pictures-${{ matrix.os }}', path: pictures/ }
+      - name: Explain a crash
+        if: always()
+        run: |
+          $cdb = Get-Item 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe', 'C:\Program Files (x86)\Windows Kits\10\Debuggers\arm64\cdb.exe' -ErrorAction Ignore | Select-Object -First 1
+          "debugger: $cdb"
+          foreach ($d in Get-ChildItem dumps -Filter *.dmp -ErrorAction Ignore | Select-Object -First 2) { & $cdb -z $d.FullName -y 'srv*C:\symbols*https://msdl.microsoft.com/download/symbols' -c '.ecxr; kn 40; q' | Select-Object -Last 60 }

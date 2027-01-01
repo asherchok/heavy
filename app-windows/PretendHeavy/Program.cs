@@ -10,8 +10,12 @@ var folder = Environment.GetEnvironmentVariable("HEAVY_PRETEND") ?? Path.Combine
 var mood = Environment.GetEnvironmentVariable("HEAVY_PRETEND_MOOD") ?? ""; // "", "calm", "empty" or "broken"
 Directory.CreateDirectory(folder);
 var log = Path.Combine(folder, "asked.txt");
-var asked = File.Exists(log) ? File.ReadAllLines(log) : [];
+string[] asked = [];
+if (File.Exists(log)) using (var reader = new StreamReader(Open(FileMode.Open))) asked = reader.ReadToEnd().Split('\n', StringSplitOptions.RemoveEmptyEntries);
 var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+
+// Several of these run at once, and the test reads the file too.
+FileStream Open(FileMode mode) => new(log, mode, mode == FileMode.Open ? FileAccess.Read : FileAccess.Write, FileShare.ReadWrite);
 
 void Print(string text)
 {
@@ -43,7 +47,7 @@ if (args is ["report", ..])
     return 0;
 }
 if (args is ["cancel", "99", ..]) return Fail("#99 is not waiting");
-File.AppendAllText(log, string.Join(' ', args) + "\n");
+using (var writer = new StreamWriter(Open(FileMode.Append))) writer.Write(string.Join(' ', args) + "\n");
 if (args is ["install", ..])
 {
     var to = Path.Combine(Environment.GetEnvironmentVariable("USERPROFILE")!, ".local", "bin");
@@ -146,7 +150,7 @@ JsonObject History(double hours)
             if (part is > 0.55 and < 0.68) continue; // the app was closed
             var wave = Math.Sin(part * 21) + Math.Sin(part * 57) * 0.4;
             double ai = 5200 + 1300 * wave, jobs = Math.Max(0, 7600 * Math.Sin(part * 13 + 1)), other = 6400 + 500 * Math.Cos(part * 9);
-            samples.Add(new JsonObject { ["time"] = t, ["available_mb"] = 32540 - ai - jobs - other, ["pressure"] = 1, ["swap_mb"] = 1800 + 400 * wave,
+            samples.Add((JsonNode)new JsonObject { ["time"] = t, ["available_mb"] = 32540 - ai - jobs - other, ["pressure"] = 1, ["swap_mb"] = 1800 + 400 * wave,
                 ["jobs_mb"] = jobs, ["ai_mb"] = ai, ["other_mb"] = other });
         }
     JsonObject Peak(string name, string kind, double gb, double ago) => new() { ["name"] = name, ["kind"] = kind, ["mb"] = gb * 1024, ["time"] = now - ago * hours * 3600 };

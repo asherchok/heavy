@@ -16,7 +16,7 @@
             <StackPanel Grid.Column="1" Spacing="2">
                 <TextBlock x:Name="NameText" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
                 <TextBlock x:Name="PlaceText" Style="{StaticResource Dim}" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
-                <TextBlock x:Name="NoteText" Style="{StaticResource Dim}" TextTrimming="CharacterEllipsis" MaxLines="2" />
+                <TextBlock x:Name="NoteText" Style="{StaticResource Dim}" TextTrimming="CharacterEllipsis" MaxLines="4" />
             </StackPanel>
             <StackPanel x:Name="Right" Grid.Column="2" Spacing="2">
                 <TextBlock x:Name="StateText" TextWrapping="Wrap" />

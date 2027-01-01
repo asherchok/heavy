@@ -109,18 +109,31 @@ function Theme([string]$theme) {
 }
 
 try {
+    try { Set-DisplayResolution -Width 1600 -Height 1000 -Force } catch { 'The screen keeps its size' }
     "$([Environment]::OSVersion.VersionString), $([Windows.Forms.SystemInformation]::VirtualScreen.Size), $([Runtime.InteropServices.RuntimeInformation]::OSArchitecture)"
     Remove-Item "$env:LOCALAPPDATA\heavy-app" -Recurse -ErrorAction Ignore
     $screens = [ordered]@{ overview = 'Overview'; ai = 'AI work'; other = 'Everything else'; jobs = 'Jobs'; history = 'History'; report = 'Report a problem'; settings = 'Settings' }
     Install $true
     Theme 'light'
     Open-App
+    Check ((Get-Content "$env:HEAVY_PRETEND\asked.txt") -join ',' -eq 'on --app-opened') 'Opening the app changes nothing by itself'
     foreach ($theme in 'light', 'dark') {
         if ($theme -eq 'dark') { Theme 'dark' } # while it is open
         foreach ($s in $screens.GetEnumerator()) { Press $s.Value; Start-Sleep 1; Photo "$theme-$($s.Key)"; if ($theme -eq 'light') { Names $s.Value } }
     }
     Desktop 'dark-desktop'
     Theme 'light'
+    Close-App
+    foreach ($plain in $null, '1') {
+        $env:HEAVY_APP_PLAIN = $plain
+        foreach ($try in 1..3) {
+            Open-App 'settings'
+            foreach ($i in 1..8) { if (-not $script:process.HasExited) { Theme ('dark', 'light')[$i % 2] } }
+            Check (-not $script:process.HasExited) "Survives changes of theme (plain: $plain, try $try)"
+            Close-App
+        }
+    }
+    $env:HEAVY_APP_PLAIN = $null; Theme 'light'
 
     # The narrow window.
     foreach ($s in 'overview', 'jobs', 'history', 'settings') { Close-App; Open-App $s; Size 400 720; Photo "narrow-$s" }
@@ -164,7 +177,7 @@ try {
     Check (Until { [Win]::IsWindowVisible($script:window) }) 'and shows the window of the first'
 
     # The cat's menu, and quitting.
-    $cat = [Win]::FindWindow('HeavyAppTray', $null)
+    $cat = [Win]::FindWindow('HeavyAppTray', 'Heavy')
     Check ($cat -ne 0) 'There is a cat beside the clock'
     $at = [Windows.Forms.SystemInformation]::VirtualScreen
     [void][Win]::PostMessage($cat, 0x8001, [IntPtr](($at.Width - 300) + (($at.Height - 60) -shl 16)), [IntPtr]0x7B)

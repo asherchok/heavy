@@ -44,7 +44,7 @@
                 <InfoBar x:Name="UpdateNote" Margin="24,12,24,0" Severity="Informational">
                     <InfoBar.ActionButton><Button Content="See it" Click="SeeUpdate" /></InfoBar.ActionButton>
                 </InfoBar>
-                <TextBlock x:Name="Heading" Grid.Row="1" Margin="24,20,24,12" Style="{StaticResource TitleTextBlockStyle}" AutomationProperties.HeadingLevel="Level1" />
+                <TextBlock x:Name="Heading" Grid.Row="1" Margin="24,4,24,12" Style="{StaticResource TitleTextBlockStyle}" AutomationProperties.HeadingLevel="Level1" />
                 <ContentControl x:Name="Host" Grid.Row="2" IsTabStop="False" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" />
             </Grid>
         </NavigationView>
