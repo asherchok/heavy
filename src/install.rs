@@ -112,7 +112,18 @@ fn without_rules(text: &str) -> Res<(String, Option<usize>)> {
     Ok((format!("{}{}", &text[..from], &text[to..]), Some(from)))
 }
 
-/// Sessions on Linux needn't read about simulators.
+/// What sessions on Linux need to know, since Apple's simulators don't exist there.
+const ANDROID_ONLY: &str = "\
+- Android emulators are shared through Heavy too. Don't start or close one yourself:
+  - `heavy sim get` prints the serial of one to use, such as `emulator-5584`. Add `--device \"Pixel 9\"` or `--os 15` only if it
+    matters. Use `adb -s <serial>`, and put `ANDROID_SERIAL=<serial>` before Gradle and other tools, which may otherwise use
+    every open emulator. It has no window; take screenshots with adb.
+  - Exit code 6 means none is free. Heavy says who has what, so choose: `--wait` (in the background), ask for a broader model,
+    or do other work first.
+  - As soon as you stop using it, `heavy sim done <serial>`. If you will return, add `--back 20m`; also add `--reserve` if your
+    app must still be on screen when you return. Build first, then get one, and not from inside a `heavy run` job.
+  - `heavy sim list` shows every open emulator. Leave the user's own ones alone.";
+
 fn rules_for(mac: bool) -> String {
     if mac {
         return RULES.trim().to_string();
@@ -120,7 +131,10 @@ fn rules_for(mac: bool) -> String {
     let (mut out, mut skip) = (vec![], false);
     for line in RULES.trim().lines() {
         if line.starts_with("- ") {
-            skip = line.starts_with("- iOS, iPadOS");
+            skip = line.starts_with("- Simulators and emulators");
+            if skip {
+                out.push(ANDROID_ONLY);
+            }
         }
         if !skip {
             out.push(line);

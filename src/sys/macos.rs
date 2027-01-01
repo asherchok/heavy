@@ -138,16 +138,25 @@ fn parse(line: &str) -> Option<(i32, Proc)> {
     }))
 }
 
-/// Running simulators: the pid at the top of each one's process tree, and its UDID.
-pub fn simulators() -> io::Result<Vec<(i32, String)>> {
-    let out = Command::new("/bin/ps").args(["-axo", "pid=,args="]).stdin(Stdio::null()).output()?;
+/// Every program running now, with its arguments.
+pub fn command_lines() -> io::Result<Vec<(i32, String)>> {
+    let out = Command::new("/bin/ps").args(["-axwwo", "pid=,args="]).stdin(Stdio::null()).output()?;
     Ok(String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(|line| {
             let (pid, args) = line.trim().split_once(' ')?;
-            let path = args.trim().strip_prefix("launchd_sim ")?;
-            let udid = path.split("/Devices/").nth(1)?.split('/').next()?;
-            Some((pid.parse().ok()?, udid.to_string()))
+            Some((pid.parse().ok()?, args.trim().to_string()))
+        })
+        .collect())
+}
+
+/// Running simulators: the pid at the top of each one's process tree, and its UDID.
+pub fn simulators() -> io::Result<Vec<(i32, String)>> {
+    Ok(command_lines()?
+        .into_iter()
+        .filter_map(|(pid, args)| {
+            let udid = args.strip_prefix("launchd_sim ")?.split("/Devices/").nth(1)?.split('/').next()?;
+            Some((pid, udid.to_string()))
         })
         .collect())
 }

@@ -31,8 +31,8 @@ This is one run of each side, with Heavy 0.9.9, so treat small differences, such
 
 ## What it does
 
-- **Shares simulators.** Five agents don't need five iPhones. On a Mac, sessions take turns with open iOS, iPadOS,
-  watchOS and visionOS simulators, and never use the same one at once.
+- **Shares simulators.** Five agents don't need five iPhones. Sessions take turns with open iOS, iPadOS,
+  watchOS and visionOS simulators (on a Mac) and Android emulators (on Mac and Linux), and never use the same one at once.
 - **Checks real memory** before starting a job, and leaves 3 GB free. Change that with `heavy reserve 6G`, or in the app's Settings.
 - **Runs as many jobs together as fit in memory.** Performance tests can ask to run alone.
 - **Keeps the line fair.** Small jobs may slip ahead, but not forever: after 10 minutes, only those that
@@ -144,7 +144,7 @@ heavy run --mem 8G -- xcodebuild -scheme MyApp build
 |---|---|
 | `heavy status` | Shows memory and who is running or waiting |
 | `heavy log` | Shows what Heavy decided and why |
-| `heavy sim list` | Shows open simulators and who has them |
+| `heavy sim list` | Shows open simulators and Android emulators, and who has them |
 | `heavy cancel <id>` | Drops or stops a job |
 | `heavy approve <id>` | Lets a job skip the memory check |
 | `heavy off` / `heavy on` | Turns Heavy off or on |

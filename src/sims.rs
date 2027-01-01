@@ -1,7 +1,8 @@
-//! Sharing iOS simulators between sessions: who has which one, and who is coming back.
+//! Sharing iOS simulators and Android emulators between sessions: who has which one, and who is coming back.
 //!
 //! Heavy only ever closes simulators it opened for an agent. Ones the user opened have no row here
 //! and are never touched. While it has any open, a small helper (`heavy sim tidy`) closes unused ones.
+use crate::android;
 use crate::config::Config;
 use crate::jobs::{footprint, missing, overdue, sleep, EX_CANCELLED, EX_DEADLOCK, EX_DECISION};
 use crate::snapshot::{agent_of, session_names};
@@ -36,13 +37,13 @@ const LONG_USE: f64 = 3600.0;
 
 #[derive(Subcommand)]
 pub enum SimCmd {
-    /// Get a simulator to use; prints its UDID. Reuses a free one, or opens one if there is room
+    /// Get a simulator or Android emulator to use; prints its UDID or serial. Reuses a free one, or opens one if there is room
     Get {
-        /// Model, such as "iPhone 17 Pro", "iPad" or "Apple Vision Pro", or the UDID of one you had
-        /// before. Leave out if any iPhone works
-        #[arg(long, default_value = "iPhone")]
-        device: String,
-        /// OS version, such as 27.2. Leave out if any version works
+        /// Model, such as "iPhone 17 Pro", "iPad", "Apple Vision Pro", "android", "android tablet" or "Pixel 9", or the
+        /// name or UDID of one you had before. Leave out if any iPhone works (any Android phone, where there are no iPhones)
+        #[arg(long)]
+        device: Option<String>,
+        /// OS version, such as 27.2, or an Android version or API level. Leave out if any version works
         #[arg(long)]
         os: Option<String>,
         /// Wait until one is free (run this in the background)
@@ -100,9 +101,19 @@ pub struct Device {
     pub name: String,
     pub os: String,
     pub booted: bool,
-    off: bool,
+    pub off: bool,
     /// Has the plain model name. Renamed ones are someone's own setup, used only when named exactly.
-    standard: bool,
+    /// Android's always have names of their own, so those go by model and shape instead.
+    pub standard: bool,
+    pub android: bool,
+    /// Reserved while it opens.
+    pub mb: f64,
+    pub model: String,
+    /// Android Studio's name for it.
+    pub label: String,
+    pub shape: &'static str,
+    /// What adb calls an open Android one, such as emulator-5584.
+    pub serial: Option<String>,
 }
 
 /// What Heavy knows about a simulator it opened or lent out.
@@ -125,6 +136,9 @@ pub struct Claim {
     /// Someone who lent it out and is expected back.
     pub back_session: Option<String>,
     pub back_until: Option<f64>,
+    mb: f64,
+    pub serial: Option<String>,
+    adb: Option<String>,
 }
 
 impl Claim {
@@ -135,7 +149,27 @@ impl Claim {
             agent_start: r.get("agent_start")?, since: r.get("since")?, until: r.get("until")?,
             shared: r.get("shared")?, booted_at: r.get("booted_at")?, back_session: r.get("back_session")?,
             back_until: r.get("back_until")?,
+            // Only Android's table has these.
+            mb: r.get("mb").unwrap_or(0.0), serial: r.get("serial").unwrap_or(None), adb: r.get("adb").unwrap_or(None),
         })
+    }
+
+    pub fn android(&self) -> bool {
+        self.serial.is_some()
+    }
+
+    fn table(&self) -> &'static str {
+        table(self.android())
+    }
+
+    /// Android's go by name as well as by serial.
+    fn is(&self, id: &str) -> bool {
+        self.udid.eq_ignore_ascii_case(id) || self.serial.as_ref().is_some_and(|s| s.eq_ignore_ascii_case(id))
+    }
+
+    /// What to call it when using it.
+    fn id(&self) -> &str {
+        self.serial.as_ref().unwrap_or(&self.udid)
     }
 
     fn held(&self) -> bool {
@@ -174,6 +208,38 @@ fn simctl(cfg: &Config) -> Command {
     c
 }
 
+/// Android's have a table of their own: a Heavy from before they were shared would take them for closed simulators.
+fn table(android: bool) -> &'static str {
+    if android { "droids" } else { "sims" }
+}
+
+/// Whether Xcode's simulators are installed. Looks for the tool first, since without Xcode, running it opens a window.
+pub fn has_apple(cfg: &Config) -> bool {
+    if cfg.simctl.is_some() || !cfg!(target_os = "macos") {
+        return cfg.simctl.is_some();
+    }
+    let chosen = std::env::var("DEVELOPER_DIR").ok().filter(|d| !d.is_empty()).or_else(|| {
+        let out = Command::new("/usr/bin/xcode-select").arg("-p").stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    });
+    chosen.is_some_and(|d| ["usr/bin/simctl", "Contents/Developer/usr/bin/simctl"].iter().any(|p| std::path::Path::new(&d).join(p).exists()))
+}
+
+/// Everything that is set up. Apple's are left out unless needed, since asking Xcode is slow and it may not be installed.
+/// `must`: they are what is being asked for, so a problem with Xcode is worth reporting.
+fn all_devices(cfg: &Config, apple: bool, must: bool) -> Res<Vec<Device>> {
+    let mut all = android::devices(cfg)?;
+    if apple && (must || has_apple(cfg)) {
+        match devices(cfg) {
+            Ok(list) => all.extend(list),
+            Err(e) if must => return Err(e),
+            Err(_) => {}
+        }
+    }
+    Ok(all)
+}
+
+/// Apple's simulators.
 pub fn devices(cfg: &Config) -> Res<Vec<Device>> {
     let out = simctl(cfg).args(["list", "-j", "devices"]).stdout(Stdio::piped()).output()?;
     if !out.status.success() {
@@ -197,6 +263,12 @@ pub fn devices(cfg: &Config) -> Res<Vec<Device>> {
                 os: format!("{platform} {}", version.join(".")),
                 booted: text("state") == "Booted",
                 off: text("state") == "Shutdown",
+                android: false,
+                mb: sim_mb(&text("name")),
+                model: String::new(),
+                label: String::new(),
+                shape: "",
+                serial: None,
             });
         }
     }
@@ -240,6 +312,9 @@ fn kind(device: &str) -> Option<&'static str> {
 }
 
 fn matches(d: &Device, device: &str, os: Option<&str>) -> bool {
+    if d.android {
+        return android::matches(d, device, os);
+    }
     let (name, want) = (d.name.to_lowercase(), device.trim().to_lowercase());
     let os_ok = os.is_none_or(|o| {
         let want = version(o);
@@ -258,6 +333,9 @@ pub fn setup_db(db: &rusqlite::Connection) -> Res<()> {
         "CREATE TABLE IF NOT EXISTS sims(udid TEXT PRIMARY KEY, name TEXT, os TEXT, opened INT, state TEXT,
             session TEXT, agent INT, agent_start TEXT, since REAL, until REAL, shared INT DEFAULT 1,
             booted_at REAL, back_session TEXT, back_until REAL);
+         CREATE TABLE IF NOT EXISTS droids(udid TEXT PRIMARY KEY, name TEXT, os TEXT, opened INT, state TEXT,
+            session TEXT, agent INT, agent_start TEXT, since REAL, until REAL, shared INT DEFAULT 1,
+            booted_at REAL, back_session TEXT, back_until REAL, mb REAL, serial TEXT, adb TEXT);
          CREATE TABLE IF NOT EXISTS sim_line(id INTEGER PRIMARY KEY AUTOINCREMENT, pid INT, start TEXT,
             device TEXT, os TEXT, session TEXT, ticket INT);
          CREATE TABLE IF NOT EXISTS sim_events(time REAL, session TEXT, name TEXT, text TEXT);",
@@ -266,9 +344,17 @@ pub fn setup_db(db: &rusqlite::Connection) -> Res<()> {
 }
 
 fn claims(t: &Tx) -> Res<Vec<Claim>> {
-    let mut q = t.db.prepare("SELECT * FROM sims ORDER BY since")?;
-    let rows = q.query_map([], Claim::read)?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    let mut all = vec![];
+    for android in [false, true] {
+        let mut q = t.db.prepare(&format!("SELECT * FROM {}", table(android)))?;
+        let rows = q.query_map([], Claim::read)?;
+        all.extend(rows.collect::<Result<Vec<_>, _>>()?);
+    }
+    for c in all.iter_mut().filter(|c| !c.android()) {
+        c.mb = sim_mb(&c.name);
+    }
+    all.sort_by(|a, b| a.since.total_cmp(&b.since));
+    Ok(all)
 }
 
 fn record(t: &Tx, session: &str, name: &str, text: &str) -> Res<()> {
@@ -281,17 +367,17 @@ fn record(t: &Tx, session: &str, name: &str, text: &str) -> Res<()> {
 fn release(t: &Tx, c: &Claim, since: f64) -> Res<()> {
     if let (Some(s), Some(until)) = (&c.back_session, c.back_until.filter(|u| *u > now())) {
         t.db.execute(
-            "UPDATE sims SET state='away', session=?, until=?, shared=1, since=?, agent=0, agent_start='', \
-             back_session=NULL, back_until=NULL WHERE udid=?",
+            &format!("UPDATE {} SET state='away', session=?, until=?, shared=1, since=?, agent=0, agent_start='', \
+             back_session=NULL, back_until=NULL WHERE udid=?", c.table()),
             params![s, until, now(), c.udid],
         )?;
     } else if c.opened {
         t.db.execute(
-            "UPDATE sims SET state='done', since=?, until=NULL, shared=1, back_session=NULL, back_until=NULL WHERE udid=?",
+            &format!("UPDATE {} SET state='done', since=?, until=NULL, shared=1, back_session=NULL, back_until=NULL WHERE udid=?", c.table()),
             params![since, c.udid],
         )?;
     } else {
-        t.db.execute("DELETE FROM sims WHERE udid=?", [&c.udid])?; // the user's own: just let go of it
+        t.db.execute(&format!("DELETE FROM {} WHERE udid=?", c.table()), [&c.udid])?; // the user's own: just let go of it
     }
     Ok(())
 }
@@ -303,20 +389,21 @@ pub fn promised(t: &Tx) -> Res<f64> {
         .map(|j| (j.mem - footprint(&j.known())).max(0.0))
         .sum();
     // One that was put aside again has stopped growing.
-    let sims: f64 = claims(t)?.iter().filter(|c| c.opened && matches!(c.state.as_str(), "booting" | "in_use") && now() - c.booted_at < WARM_UP).map(|c| sim_mb(&c.name)).sum();
+    let sims: f64 = claims(t)?.iter().filter(|c| c.opened && ((c.android() && c.state == "booting")
+        || (matches!(c.state.as_str(), "booting" | "in_use") && now() - c.booted_at < WARM_UP))).map(|c| c.mb).sum();
     Ok(jobs + sims)
 }
 
 /// Why another simulator can't open now, or None if it can.
-fn no_room(cfg: &Config, t: &Tx, device: &str) -> Res<Option<String>> {
+fn no_room(cfg: &Config, t: &Tx, needs: f64) -> Res<Option<String>> {
     if cfg.is_off() {
         return Ok(None);
     }
     let (m, promised) = (cfg.memory()?, promised(t)?);
-    if m.available_mb - promised < sim_mb(device) + cfg.reserve_mb() {
+    if m.available_mb - promised < needs + cfg.reserve_mb() {
         let also = if promised > 0.0 { format!(", {} of it already promised", gb(promised)) } else { String::new() };
         return Ok(Some(format!("opening another needs {} plus a {} margin, and {} is available{also}",
-                               gb(sim_mb(device)), gb(cfg.reserve_mb()), gb(m.available_mb))));
+                               gb(needs), gb(cfg.reserve_mb()), gb(m.available_mb))));
     }
     Ok((m.pressure >= 2).then(|| format!("{} reports memory pressure", sys::NAME)))
 }
@@ -355,10 +442,15 @@ fn kept_for_job(cfg: &Config, t: &Tx) -> Res<Option<String>> {
 fn sweep(cfg: &Config, t: &Tx, procs: &Procs, devices: &[Device], listed: f64) -> Res<Vec<Claim>> {
     let names = session_names(cfg, procs);
     for c in claims(t)? {
+        if !c.android() && !devices.iter().any(|d| !d.android) {
+            continue; // nobody asked Xcode this time
+        }
         let device = devices.iter().find(|d| d.udid == c.udid);
         let starting = c.state == "booting" && now() - c.booted_at < 180.0;
-        if !device.is_some_and(|d| d.booted) && !starting && c.since < listed {
-            t.db.execute("DELETE FROM sims WHERE udid=?", [&c.udid])?;
+        // With another serial, it is one the user opened since.
+        let open = device.is_some_and(|d| d.booted && d.serial == c.serial);
+        if !open && !starting && c.since < listed {
+            t.db.execute(&format!("DELETE FROM {} WHERE udid=?", c.table()), [&c.udid])?;
             if c.state != "closing" {
                 record(t, &c.session, &c.name, "was closed outside Heavy")?;
             }
@@ -366,7 +458,9 @@ fn sweep(cfg: &Config, t: &Tx, procs: &Procs, devices: &[Device], listed: f64) -
         }
         let gone = c.agent > 0 && !names.contains_key(&c.session)
             && !procs.get(&c.agent).is_some_and(|p| p.start == c.agent_start);
-        if gone && matches!(c.state.as_str(), "in_use" | "away") {
+        // The command that was opening it was killed, but the emulator itself carried on.
+        let abandoned = c.state == "booting" && open && (gone || (c.android() && now() - c.booted_at > 190.0));
+        if abandoned || (gone && matches!(c.state.as_str(), "in_use" | "away")) {
             record(t, &c.session, &c.name, "is free: its session closed")?;
             release(t, &c, now())?;
         } else if c.state == "away" && c.until.unwrap_or(0.0) <= now() {
@@ -374,7 +468,7 @@ fn sweep(cfg: &Config, t: &Tx, procs: &Procs, devices: &[Device], listed: f64) -
             release(t, &c, c.until.unwrap_or(0.0))?;
         }
     }
-    let tight = no_room(cfg, t, "")?.is_some();
+    let tight = no_room(cfg, t, SIM_MB)?.is_some();
     let limit = if tight { IDLE_TIGHT } else { IDLE_ROOMY } * cfg.sim_speed;
     let mut close = vec![];
     for c in claims(t)? {
@@ -419,19 +513,23 @@ fn starved(cfg: &Config, t: &Tx, spare: usize) -> Res<bool> {
 }
 
 fn mark_closing(t: &Tx, c: &Claim) -> Res<()> {
-    t.db.execute("UPDATE sims SET state='closing', since=? WHERE udid=?", params![now(), c.udid])?;
+    t.db.execute(&format!("UPDATE {} SET state='closing', since=? WHERE udid=?", c.table()), params![now(), c.udid])?;
     Ok(())
 }
 
 fn shut_down(cfg: &Config, list: &[Claim]) {
     for c in list {
-        let _ = simctl(cfg).args(["shutdown", &c.udid]).spawn(); // finishes on its own
+        if let Some(serial) = &c.serial {
+            android::close(cfg, &c.udid, serial, c.adb.as_deref().unwrap_or("adb"), c.state == "closing");
+        } else {
+            let _ = simctl(cfg).args(["shutdown", &c.udid]).spawn(); // finishes on its own
+        }
     }
 }
 
 enum Step {
     Have(Claim, &'static str),
-    Boot(Device),
+    Boot(Device, Option<String>),
     Close(Claim),
     No { why: Vec<String>, ask: Option<String> },
 }
@@ -447,19 +545,20 @@ struct Want<'a> {
 
 fn decide(cfg: &Config, t: &Tx, procs: &Procs, all: &[Device], w: &Want) -> Res<Step> {
     let mut fit: Vec<&Device> = all.iter().filter(|d| matches(d, w.device, w.os)).collect();
-    fit.sort_by(|a, b| version(&b.os).cmp(&version(&a.os)).then(a.name.len().cmp(&b.name.len())).then(a.name.cmp(&b.name)));
+    let odd = |d: &Device| d.android && d.shape != "phone";
+    fit.sort_by(|a, b| odd(a).cmp(&odd(b)).then(version(&b.os).cmp(&version(&a.os))).then(a.name.len().cmp(&b.name.len())).then(a.name.cmp(&b.name)));
     let rows = claims(t)?;
     let row = |d: &Device| rows.iter().find(|c| c.udid == d.udid);
     let take = |c: &Claim, d: &Device, how: &'static str| -> Res<Step> {
         let lender = (c.state == "away" && c.session != w.session).then(|| (c.session.clone(), c.until));
         let (back, until) = lender.map_or((c.back_session.clone(), c.back_until), |(s, u)| (Some(s), u));
         t.db.execute(
-            "UPDATE sims SET state='in_use', session=?, agent=?, agent_start=?, since=?, until=NULL, shared=1, \
-             back_session=?, back_until=? WHERE udid=?",
+            &format!("UPDATE {} SET state='in_use', session=?, agent=?, agent_start=?, since=?, until=NULL, shared=1, \
+             back_session=?, back_until=? WHERE udid=?", c.table()),
             params![w.session, w.agent.0, w.agent.1, now(), back, until, d.udid],
         )?;
         record(t, w.session, &d.name, how)?;
-        let mut q = t.db.prepare("SELECT * FROM sims WHERE udid=?")?;
+        let mut q = t.db.prepare(&format!("SELECT * FROM {} WHERE udid=?", c.table()))?;
         Ok(Step::Have(q.query_row([&d.udid], Claim::read)?, how))
     };
     // 1. One this session already has, or was coming back to.
@@ -501,19 +600,25 @@ fn decide(cfg: &Config, t: &Tx, procs: &Procs, all: &[Device], w: &Want) -> Res<
     // 3. Open another if there is room, closing a finished one first if that makes room.
     // Someone ahead who could also use the room goes first; they check every couple of seconds.
     let turn = !ahead.iter().any(|(dev, os)| all.iter().any(|d| d.off && row(d).is_none() && matches(d, dev, os.as_deref())));
-    let short = match no_room(cfg, t, fit.first().map_or(w.device, |d| d.name.as_str()))? {
+    let closed = fit.iter().find(|d| d.off && row(d).is_none());
+    let short = match no_room(cfg, t, closed.or(fit.first()).map_or(SIM_MB, |d| d.mb))? {
         None => kept_for_job(cfg, t)?,
         short => short,
     };
-    let closed = fit.iter().find(|d| d.off && row(d).is_none());
     if let (Some(d), None, true) = (closed, &short, turn) {
+        let taken: Vec<String> = rows.iter().filter_map(|c| c.serial.clone()).chain(all.iter().filter_map(|d| d.serial.clone())).collect();
+        let serial = if d.android { Some(android::free_serial(&taken).ok_or("adb can't see more emulators than are open now")?) } else { None };
         t.db.execute(
-            "INSERT INTO sims(udid,name,os,opened,state,session,agent,agent_start,since,booted_at) \
-             VALUES(?,?,?,1,'booting',?,?,?,?,?)",
+            &format!("INSERT INTO {}(udid,name,os,opened,state,session,agent,agent_start,since,booted_at) \
+             VALUES(?,?,?,1,'booting',?,?,?,?,?)", table(d.android)),
             params![d.udid, d.name, d.os, w.session, w.agent.0, w.agent.1, now(), now()],
         )?;
+        if d.android {
+            let adb = android::adb(cfg).map(|p| p.to_string_lossy().into_owned());
+            t.db.execute("UPDATE droids SET mb=?, serial=?, adb=? WHERE udid=?", params![d.mb, serial, adb, d.udid])?;
+        }
         record(t, w.session, &d.name, "opening: no free match, and there is room")?;
-        return Ok(Step::Boot((*d).clone()));
+        return Ok(Step::Boot((*d).clone(), serial));
     }
     // Borrow only when there is no other way: it can disturb what its session left on screen.
     if let Some((d, c)) = spare {
@@ -540,19 +645,40 @@ fn decide(cfg: &Config, t: &Tx, procs: &Procs, all: &[Device], w: &Want) -> Res<
     if closed.is_some() {
         why.extend(short.clone());
         for c in rows.iter().filter(|c| c.session == w.session && c.opened && matches!(c.state.as_str(), "in_use" | "away")) {
-            why.push(format!("you have {} open yourself: `heavy sim done {}` makes room if you can do without it", c.name, c.udid));
+            why.push(format!("you have {} open yourself: `heavy sim done {}` makes room if you can do without it", c.name, c.id()));
         }
+    }
+    let want_android = fit.iter().any(|d| d.android);
+    if want_android && closed.is_none() {
+        why.push(android::how_to_add(cfg, fit.first().map_or("", |d| d.shape)));
     }
     // An iPhone is no use to someone who needs a Watch.
     let wanted = fit.first().map_or(w.device, |d| d.name.as_str());
-    let same_kind = |c: &Claim| kind(wanted).is_none_or(|k| kind(&c.name) == Some(k));
+    let same_kind = |c: &Claim| c.android() == want_android && kind(wanted).is_none_or(|k| kind(&c.name) == Some(k));
     for c in rows.iter().filter(|c| free(c) && same_kind(c) && !fit.iter().any(|d| d.udid == c.udid)) {
         why.push(format!("free now if it would do instead: {} ({})", c.name, c.os));
     }
     let stubborn = fit.iter().filter_map(|d| row(d)).chain(rows.iter().filter(|_| short.is_some()))
         .find(|c| (c.state == "away" && !c.shared) || (c.state == "in_use" && now() - c.since > LONG_USE && c.session != w.session));
-    let ask = stubborn.map(|c| format!("{} ({}) is {} [{}]", c.name, c.os, c.describe(&names), c.udid));
+    let ask = stubborn.map(|c| format!("{} ({}) is {} [{}]", c.name, c.os, c.describe(&names), c.id()));
     Ok(Step::No { why, ask })
+}
+
+/// Whether any of Apple's have to be looked at: because Heavy has notes about some, or someone is waiting for one.
+fn apple_needed(t: &Tx, droids: &[Device]) -> Res<bool> {
+    setup(t)?;
+    let mut q = t.db.prepare("SELECT device FROM sim_line")?;
+    let wanted: Vec<String> = q.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    Ok(claims(t)?.iter().any(|c| !c.android()) || wanted.iter().any(|d| !android::is_wanted(droids, d)))
+}
+
+fn no_android_match(cfg: &Config, all: &[Device], device: &str, os: Option<&str>) {
+    if cfg.android.is_none() {
+        return say("Android's emulator isn't installed here (looked at ANDROID_HOME and the usual folder). Ask the user before installing it");
+    }
+    let here: Vec<String> = all.iter().map(|d| format!("{} ({}, {})", d.name, if d.model.is_empty() { d.shape } else { &d.model }, d.os)).collect();
+    say(&format!("no Android device here matches \"{device}\"{}. {}. {}.", os.map_or(String::new(), |o| format!(" with version {o}")),
+                 if here.is_empty() { "None are set up".into() } else { format!("Set up: {}", here.join(", ")) }, android::how_to_add(cfg, device)));
 }
 
 fn get(cfg: &Config, device: &str, os: Option<&str>, wait: bool, another: bool) -> Res<i32> {
@@ -563,11 +689,18 @@ fn get(cfg: &Config, device: &str, os: Option<&str>, wait: bool, another: bool) 
     let procs = sys::processes()?;
     let me = std::process::id() as i32;
     let mut w = Want { device, os, another, session: &session, agent: agent_of(cfg, &procs, &session), wait_id: None };
-    let all = devices(cfg)?;
+    let droids = android::devices(cfg)?;
+    let want_android = android::is_wanted(&droids, device);
+    let all = if want_android { droids } else { all_devices(cfg, true, has_apple(cfg))? };
+    if want_android && !all.iter().any(|d| matches(d, device, os)) {
+        no_android_match(cfg, &all, device, os);
+        return Ok(EX_USAGE);
+    }
     if !all.iter().any(|d| matches(d, device, os)) {
-        let mut models: Vec<String> = all.iter().filter(|d| !d.os.starts_with("watch")).map(|d| format!("{} ({})", d.name, d.os)).collect();
+        let mut models: Vec<String> = all.iter().filter(|d| !d.android && !d.os.starts_with("watch")).map(|d| format!("{} ({})", d.name, d.os)).collect();
         models.sort();
-        if let Some((name, kind, on, runtime)) = creatable(cfg, device, os)? {
+        let could_be = if has_apple(cfg) { creatable(cfg, device, os)? } else { None };
+        if let Some((name, kind, on, runtime)) = could_be {
             say(&format!("there is no {name} here yet, but one can be made from what is installed, with no download: \
                           `xcrun simctl create \"{name}\" {kind} {runtime}` ({on}). It adds a simulator to the user's Xcode, \
                           so ask them first, then run `heavy sim get --device \"{name}\"`. Or use one of these: {}.", models.join(", ")));
@@ -586,7 +719,7 @@ fn get(cfg: &Config, device: &str, os: Option<&str>, wait: bool, another: bool) 
             Ok(t.db.last_insert_rowid())
         })?);
     }
-    let out = seek(cfg, &mut s, &w, ticket);
+    let out = seek(cfg, &mut s, &w, ticket, !want_android);
     if let Some(id) = w.wait_id {
         s.locked(|t| Ok(t.db.execute("DELETE FROM sim_line WHERE id=?", [id])?))?;
     }
@@ -613,9 +746,15 @@ fn deadlocked(cfg: &Config, t: &Tx, procs: &Procs, all: &[Device]) -> Res<Vec<i6
             line.push(Waiter { id: r.get(0)?, session: r.get(3)?, ticket: r.get(4)?, device: r.get(5)?, os: r.get(6)? });
         }
     }
-    let (claims, tight) = (claims(t)?, no_room(cfg, t, "")?.is_some());
+    let claims = claims(t)?;
     let (running, queued) = (t.jobs("WHERE state='running'", [])?, t.queue()?);
+    let mut tight = HashMap::new();
+    for w in &line {
+        let size = all.iter().find(|d| d.off && matches(d, &w.device, w.os.as_deref())).map_or(SIM_MB, |d| d.mb);
+        tight.insert(w.id, no_room(cfg, t, size)?.is_some());
+    }
     let blockers = |w: &Waiter| -> Vec<&Claim> {
+        let tight = tight[&w.id];
         let fits = |d: &Device| matches(d, &w.device, w.os.as_deref());
         let unopened = all.iter().any(|d| d.off && fits(d) && !claims.iter().any(|c| c.udid == d.udid));
         claims.iter().filter(|c| c.held() && (all.iter().any(|d| d.udid == c.udid && fits(d)) || (tight && unopened))).collect()
@@ -639,14 +778,16 @@ fn deadlocked(cfg: &Config, t: &Tx, procs: &Procs, all: &[Device]) -> Res<Vec<i6
     }
 }
 
-fn seek(cfg: &Config, s: &mut Store, w: &Want, ticket: Option<i64>) -> Res<i32> {
+fn seek(cfg: &Config, s: &mut Store, w: &Want, ticket: Option<i64>, apple: bool) -> Res<i32> {
     let (begun, mut last, mut closes) = (Instant::now(), String::new(), 0);
     let mut stuck: Option<Instant> = None;
     loop {
         if sys::stop_requested() {
             return Ok(EX_CANCELLED);
         }
-        let (listed, procs, all) = (now(), sys::processes()?, devices(cfg)?);
+        let droids = android::devices(cfg)?;
+        let needed = apple || s.locked(|t| apple_needed(t, &droids))?;
+        let (listed, procs, all) = (now(), sys::processes()?, all_devices(cfg, needed, apple)?);
         let (step, close, deadlock, in_job) = s.locked(|t| {
             let close = sweep(cfg, t, &procs, &all, listed)?;
             let step = decide(cfg, t, &procs, &all, w)?;
@@ -662,37 +803,65 @@ fn seek(cfg: &Config, s: &mut Store, w: &Want, ticket: Option<i64>) -> Res<i32> 
         shut_down(cfg, &close);
         match step {
             Step::Have(c, how) => {
+                if let Some(serial) = c.serial.as_ref().filter(|s| !android::answers(c.adb.as_deref().unwrap_or("adb"), s)) {
+                    s.locked(|t| {
+                        record(t, w.session, &c.name, "closed: it stopped responding")?;
+                        mark_closing(t, &c)
+                    })?;
+                    shut_down(cfg, std::slice::from_ref(&c));
+                    say(&format!("{} ({serial}) isn't responding, so Heavy is closing it. Ask again in a minute", c.name));
+                    return Ok(1);
+                }
                 let names = session_names(cfg, &procs);
                 let lender = c.back_session.as_ref().filter(|b| *b != w.session).and(c.back_until.filter(|u| *u > now()));
                 say(&format!("{} ({}) is yours, {how}.{}", c.name, c.os, lender.map_or(String::new(), |u| format!(
                     " It belongs to {}, due back within {}m: don't delete their app or data, and release it soon.",
                     names.get(c.back_session.as_deref().unwrap_or("")).map_or("another session".into(), |n| format!("\"{n}\"")),
                     ((u - now()) / 60.0).ceil()))));
-                return finish(&c.udid);
+                return finish(&c.udid, c.serial.as_deref(), c.adb);
             }
-            Step::Boot(d) => {
+            Step::Boot(d, serial) => {
+                let forget = |t: &Tx| -> Res<usize> { Ok(t.db.execute(&format!("DELETE FROM {} WHERE udid=?", table(d.android)), [&d.udid])?) };
+                if d.android && in_job {
+                    // It would count as part of the job, and keep it from ending.
+                    s.locked(forget)?;
+                    say("an emulator can't be opened from inside a Heavy job. Get it first with `heavy sim get`, then submit the job");
+                    return Ok(EX_USAGE);
+                }
                 say(&format!("opening {} ({}) in the background", d.name, d.os));
-                let booted = simctl(cfg).args(["boot", &d.udid]).status()?.success()
-                    && simctl(cfg).args(["bootstatus", &d.udid]).status()?.success();
+                let mut why = String::new();
+                let booted = match &serial {
+                    Some(serial) => {
+                        let opened = android::open(cfg, &d, serial).unwrap_or_else(|e| Err(e.to_string()));
+                        opened.map_err(|e| why = format!(": {e}")).is_ok()
+                    }
+                    None => simctl(cfg).args(["boot", &d.udid]).status()?.success()
+                        && simctl(cfg).args(["bootstatus", &d.udid]).status()?.success(),
+                };
                 let kept = s.locked(|t| {
                     if !booted {
-                        t.db.execute("DELETE FROM sims WHERE udid=?", [&d.udid])?;
+                        forget(t)?;
                         return Ok(false);
                     }
-                    Ok(t.db.execute("UPDATE sims SET state='in_use', since=? WHERE udid=? AND session=?",
+                    Ok(t.db.execute(&format!("UPDATE {} SET state='in_use', since=? WHERE udid=? AND session=?", table(d.android)),
                                     params![now(), d.udid, w.session])? == 1)
                 })?;
                 if !kept {
-                    say(&format!("{} didn't start. Try again, or pick another model", d.name));
+                    say(&format!("{} didn't start{why}. Try again, or pick another model", d.name));
                     return Ok(1);
                 }
                 say(&format!("{} ({}) is yours, newly opened.", d.name, d.os));
-                return finish(&d.udid);
+                return finish(&d.udid, serial.as_deref(), android::adb(cfg).map(|p| p.to_string_lossy().into_owned()));
             }
             Step::Close(c) if closes < 4 => {
                 closes += 1;
                 say(&format!("closing {} to make room: nobody needs it", c.name));
-                let _ = simctl(cfg).args(["shutdown", &c.udid]).status();
+                if c.android() {
+                    shut_down(cfg, std::slice::from_ref(&c));
+                    android::wait_closed(cfg, &c.udid);
+                } else {
+                    let _ = simctl(cfg).args(["shutdown", &c.udid]).status();
+                }
                 sleep(cfg.poll);
             }
             Step::Close(_) => sleep(cfg.poll),
@@ -741,8 +910,16 @@ fn seek(cfg: &Config, s: &mut Store, w: &Want, ticket: Option<i64>) -> Res<i32> 
     }
 }
 
-fn finish(udid: &str) -> Res<i32> {
+fn finish(udid: &str, serial: Option<&str>, adb: Option<String>) -> Res<i32> {
     start_tidy()?;
+    if let (Some(serial), Some(adb)) = (serial, adb) {
+        say(&format!("Use it as `{adb} -s {serial}`. Set ANDROID_SERIAL={serial} for Gradle and other tools, or they may use every \
+                      open emulator. It has no window; for a screenshot: `adb -s {serial} exec-out screencap -p > shot.png`. When you \
+                      stop using it: `heavy sim done {serial}`, adding --back 20m if you will return, and --reserve if nobody may \
+                      touch it meanwhile."));
+        let _ = writeln!(std::io::stdout(), "{serial}");
+        return Ok(0);
+    }
     say(&format!("Use it by UDID, never \"booted\". When you stop using it: `heavy sim done {udid}`, adding --back 20m if \
                   you will return, and --reserve if nobody may touch it meanwhile."));
     let _ = writeln!(std::io::stdout(), "{udid}");
@@ -754,7 +931,7 @@ fn done(cfg: &Config, udid: &str, back: Option<f64>, reserve: bool, close: bool,
     let mut s = Store::open(cfg)?;
     let shut = s.locked(|t| {
         setup(t)?;
-        let Some(c) = claims(t)?.into_iter().find(|c| c.udid.eq_ignore_ascii_case(udid)) else {
+        let Some(c) = claims(t)?.into_iter().find(|c| c.is(udid)) else {
             say("nobody has that simulator through Heavy now (it may have been closed already), so there is nothing to release");
             return Ok(Err(EX_USAGE));
         };
@@ -771,7 +948,7 @@ fn done(cfg: &Config, udid: &str, back: Option<f64>, reserve: bool, close: bool,
                 say(&format!("{} goes back to the session that lent it, so it can't be kept for you", c.name));
                 return Ok(Ok(None));
             }
-            t.db.execute("UPDATE sims SET state='away', until=?, shared=?, since=? WHERE udid=?",
+            t.db.execute(&format!("UPDATE {} SET state='away', until=?, shared=?, since=? WHERE udid=?", c.table()),
                          params![until, !reserve, now(), c.udid])?;
             let how = if reserve { "nobody else may use it" } else { "others may use it" };
             record(t, &session, &c.name, &format!("kept open: back within {:.0}m, {how}", back / 60.0))?;
@@ -801,15 +978,12 @@ fn done(cfg: &Config, udid: &str, back: Option<f64>, reserve: bool, close: bool,
 
 /// Every open simulator, with notes brought up to date. Used by `heavy sim list` and the app.
 pub fn overview(cfg: &Config, s: &mut Store, procs: &Procs) -> Res<Vec<Value>> {
-    let running = sys::simulators()?;
-    let any = s.locked(|t| {
-        setup(t)?;
-        Ok(!claims(t)?.is_empty())
-    })?;
-    if !any && running.is_empty() && cfg.simctl.is_none() {
-        return Ok(vec![]); // don't start Xcode's tools for nothing
-    }
-    let (listed, all) = (now(), devices(cfg)?);
+    let mut running = sys::simulators()?;
+    // Don't start Xcode's tools for nothing.
+    let droids = android::devices(cfg)?;
+    let apple = cfg.simctl.is_some() || !running.is_empty() || s.locked(|t| apple_needed(t, &droids))?;
+    running.extend(android::running(cfg)?.into_iter().map(|o| (o.pid, o.avd)));
+    let (listed, all) = (now(), all_devices(cfg, apple, apple && droids.is_empty())?);
     let (rows, close) = s.locked(|t| {
         let close = sweep(cfg, t, procs, &all, listed)?;
         Ok((claims(t)?, close))
@@ -823,7 +997,7 @@ pub fn overview(cfg: &Config, s: &mut Store, procs: &Procs) -> Res<Vec<Value>> {
         }
         let mb = running.iter().find(|(_, u)| *u == d.udid)
             .map_or(0.0, |(pid, _)| footprint(&crate::jobs::tree(*pid, procs)));
-        Some(json!({"udid": d.udid, "name": d.name, "os": d.os, "mb": mb,
+        Some(json!({"udid": d.udid, "serial": c.and_then(|c| c.serial.as_ref()).or(d.serial.as_ref()), "name": d.name, "os": d.os, "mb": mb,
                     "state": c.map_or("user", |c| c.state.as_str()), "opened_by_heavy": c.is_some_and(|c| c.opened),
                     "session": c.map(|c| c.session.clone()),
                     "text": c.map_or("opened by you or outside Heavy; Heavy leaves it alone".to_string(), |c| c.describe(&names))}))
@@ -842,7 +1016,8 @@ fn list(cfg: &Config, as_json: bool) -> Res<i32> {
     } else {
         for v in &sims {
             let t = |k: &str| v[k].as_str().unwrap_or("").to_string();
-            out += &format!("{} ({})  {}  {}  {}\n", t("name"), t("os"), gb(v["mb"].as_f64().unwrap_or(0.0)), t("udid"), t("text"));
+            let id = if v["serial"].is_string() { t("serial") } else { t("udid") };
+            out += &format!("{} ({})  {}  {id}  {}\n", t("name"), t("os"), gb(v["mb"].as_f64().unwrap_or(0.0)), t("text"));
         }
     }
     let _ = std::io::stdout().write_all(out.as_bytes());
@@ -852,7 +1027,11 @@ fn list(cfg: &Config, as_json: bool) -> Res<i32> {
 fn keep(cfg: &Config, udid: &str) -> Res<i32> {
     Store::open(cfg)?.locked(|t| {
         setup(t)?;
-        let n = t.db.execute("DELETE FROM sims WHERE udid=? COLLATE NOCASE AND state<>'closing'", [udid])?;
+        let found = claims(t)?.into_iter().find(|c| c.is(udid) && c.state != "closing");
+        let n = match &found {
+            Some(c) => t.db.execute(&format!("DELETE FROM {} WHERE udid=?", c.table()), [&c.udid])?,
+            None => 0,
+        };
         record(t, &session_id(), udid, "kept for the user")?;
         say(if n > 0 { "it's the user's now: Heavy won't close or lend it" } else { "Heavy wasn't managing that one" });
         Ok(0)
@@ -904,12 +1083,14 @@ pub fn has_claim(cfg: &Config, session: &str, device: Option<&str>) -> Res<bool>
 
 /// Closes simulators once their notes run out, then ends when Heavy has none open. One runs at a time.
 fn tidy(cfg: &Config) -> Res<i32> {
-    let lock = std::fs::File::create(cfg.home.join("tidy.lock"))?;
+    let lock = std::fs::File::create(cfg.home.join("tidy-all.lock"))?;
     if lock.try_lock().is_err() {
         return Ok(0);
     }
     while cfg.home.join("queue.db").exists() {
-        let (listed, procs, all) = (now(), sys::processes()?, devices(cfg)?);
+        let droids = android::devices(cfg)?;
+        let apple = Store::open(cfg)?.locked(|t| apple_needed(t, &droids))?;
+        let (listed, procs, all) = (now(), sys::processes()?, all_devices(cfg, apple, false)?);
         let (close, left) = Store::open(cfg)?.locked(|t| {
             setup(t)?;
             Ok((sweep(cfg, t, &procs, &all, listed)?, claims(t)?.len()))
@@ -932,7 +1113,7 @@ fn start_tidy() -> Res<()> {
 
 pub fn run(cfg: &Config, cmd: SimCmd) -> Res<i32> {
     match cmd {
-        SimCmd::Get { device, os, wait, another } => get(cfg, &device, os.as_deref(), wait, another),
+        SimCmd::Get { device, os, wait, another } => get(cfg, device.as_deref().unwrap_or(if has_apple(cfg) { "iPhone" } else { "android" }), os.as_deref(), wait, another),
         SimCmd::Done { udid, back, reserve, close, user_said_so } => done(cfg, &udid, back, reserve, close, user_said_so),
         SimCmd::List { json } => list(cfg, json),
         SimCmd::Keep { udid } => keep(cfg, &udid),

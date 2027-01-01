@@ -414,8 +414,8 @@ struct JobsScreen: View {
                        jobs: monitor.active.filter { !$0.isWaiting })
             JobSection(title: "Waiting", empty: "Nothing is waiting.", monitor: monitor,
                        jobs: monitor.active.filter(\.isWaiting))
-            Section("Simulators") {
-                if monitor.simulators.isEmpty { Text("No simulators are open.").foregroundStyle(.secondary) }
+            Section("Simulators and emulators") {
+                if monitor.simulators.isEmpty { Text("None are open.").foregroundStyle(.secondary) }
                 ForEach(monitor.simulators) { SimulatorLine(monitor: monitor, simulator: $0) }
             }
             JobSection(title: "Finished, cancelled and expired", empty: "No jobs yet.", monitor: monitor,
@@ -428,9 +428,13 @@ private struct SimulatorLine: View {
     let monitor: Monitor
     let simulator: Simulator
 
+    private var symbol: String {
+        if simulator.os.hasPrefix("visionOS") { "vision.pro" } else if simulator.os.hasPrefix("Android") { "candybarphone" } else { "iphone" }
+    }
+
     var body: some View {
         HStack(spacing: 12) {
-            Image(systemName: simulator.os.hasPrefix("visionOS") ? "vision.pro" : "iphone").frame(width: 20)
+            Image(systemName: symbol).frame(width: 20)
             VStack(alignment: .leading) {
                 Text(verbatim: "\(simulator.name) (\(simulator.os))")
                 Text(verbatim: simulator.text).font(.caption).foregroundStyle(.secondary)
@@ -439,7 +443,7 @@ private struct SimulatorLine: View {
             if simulator.openedByHeavy && simulator.state != "closing" {
                 Button("Keep for me") { Task { await monitor.keep(simulator) } }
                     .controlSize(.small)
-                    .help("Heavy won't close this simulator or lend it to another session")
+                    .help("Heavy won't close this or lend it to another session")
             }
             Text(verbatim: memoryText(simulator.mb)).monospacedDigit()
         }

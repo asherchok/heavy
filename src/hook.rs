@@ -150,7 +150,7 @@ fn is_heavy(cfg: &Config, seg: &[String]) -> bool {
                 && !any(&["-version", "-list", "-showsdks", "-showBuildSettings", "-showdestinations", "-help"])
         }
         "gradle" | "gradlew" => !any(&["--version", "-v", "--stop", "--status", "--help", "tasks"]),
-        "emulator" => args.iter().any(|a| *a == "-avd" || a.starts_with('@')),
+        "emulator" => args.iter().any(|a| *a == "-avd" || a.starts_with('@')), // inside `heavy run`, this names the job
         "Unity" => true,
         "docker" | "docker-compose" => args.iter().filter(|a| !a.starts_with('-')).take(2).any(|a| *a == "build"),
         "ollama" => args.first() == Some(&"run"),
@@ -167,6 +167,50 @@ fn is_heavy(cfg: &Config, seg: &[String]) -> bool {
 
 const GET_SIM: &str = "run `heavy sim get`, adding --device \"iPhone 17 Pro\" or --os 27.2 only if it matters. It \
     reuses a free simulator or opens one without a window, and prints the UDID to use";
+
+/// What adb is asked to do, after the options that come first. None if those name a device, or there is no request.
+fn adb_request<'a>(args: &[&'a str]) -> Option<Vec<&'a str>> {
+    let mut i = 0;
+    while args.get(i)?.starts_with('-') {
+        match args[i] {
+            "-s" | "-d" | "-t" => return None,
+            "-H" | "-P" | "-L" => i += 2,
+            _ => i += 1,
+        }
+    }
+    Some(args[i..].to_vec())
+}
+
+/// Commands that would open or close an Android emulator behind Heavy's back.
+fn emulator_problem(seg: &[String]) -> Option<String> {
+    let args: Vec<&str> = seg[1..].iter().map(String::as_str).collect();
+    let closes = || {
+        let all = args.join(" ");
+        args.first() != Some(&"-d") && (all.ends_with("emu kill") || all.contains("reboot -p"))
+    };
+    match base(&seg[0]) {
+        "emulator" => {
+            let name = args.iter().position(|a| *a == "-avd").and_then(|i| args.get(i + 1)).copied()
+                .or_else(|| args.iter().find_map(|a| a.strip_prefix('@')))?;
+            Some(format!("Heavy shares Android emulators between sessions, so don't open one yourself. Instead run \
+                          `heavy sim get --device {name}`, or `--device android` if any phone will do. It reuses a free one or opens one \
+                          without a window, and prints the serial to use with adb. Only if the user asked to see its window: \
+                          heavy run --mem 4G --stays-open -- emulator -avd {name}"))
+        }
+        "adb" if args.contains(&"kill-server") => Some("This cuts every session off from its emulator or phone for a moment. If adb is \
+            stuck, try `adb reconnect offline` first, and ask the user before stopping it.".into()),
+        "flutter" if args.first() == Some(&"emulators") && args.contains(&"--launch") => Some("Heavy shares Android emulators between \
+            sessions, so don't open one yourself. Instead run `heavy sim get --device android`, then give Flutter the serial it \
+            prints: `flutter run -d <serial>`.".into()),
+        "pkill" | "killall" if args.iter().any(|a| a.contains("qemu-system") || *a == "emulator") => Some("This closes every session's \
+            emulator, and the user's own. Use `heavy sim done <serial> --close` for the one you have.".into()),
+        "adb" if closes() => Some(
+            "Another session may be using that emulator, and closing it like this can lose what was just changed. Tell Heavy instead: \
+             `heavy sim done <serial>` when you are finished, with --back 20m if you will return, or --close to close it now. If you \
+             started it with `heavy run`, use `heavy cancel <id>`.".into()),
+        _ => None,
+    }
+}
 
 /// Simulator commands that would open, close or wipe one behind Heavy's back.
 fn sim_problem(seg: &[String]) -> Option<String> {
@@ -201,8 +245,79 @@ fn sim_problem(seg: &[String]) -> Option<String> {
 }
 
 fn not_yours(c: &sims::Claim) -> String {
+    if let Some(serial) = &c.serial {
+        return format!("Heavy has given {serial} ({}) to another session, so don't touch it. Get your own: `heavy sim get --device \
+                        android`. `heavy sim list` shows who has what.", c.name);
+    }
     format!("Heavy has given {} to another session, so don't touch it. Get your own: {GET_SIM}. \
              `heavy sim list` shows who has what.", c.name)
+}
+
+/// The simple commands in a command line, including those handed to `bash -c` or `heavy run --`.
+fn every_part(command: &str, depth: usize) -> Vec<Vec<String>> {
+    let mut out = vec![];
+    for raw in segments(command).unwrap_or_default() {
+        let mut seg = strip_prefix(&raw);
+        if seg.first().is_some_and(|p| base(p) == "heavy") {
+            let Some(at) = seg.iter().position(|a| a == "--") else { continue };
+            seg = strip_prefix(&seg[at + 1..]);
+        }
+        match inner(seg).filter(|_| depth < 3) {
+            Some(c) => out.extend(every_part(c, depth + 1)),
+            None if !seg.is_empty() => out.push(seg.to_vec()),
+            None => {}
+        }
+    }
+    out
+}
+
+/// Uses whichever Android device is there, or all of them, without saying which.
+fn any_android(seg: &[String]) -> bool {
+    let args: Vec<&str> = seg[1..].iter().map(String::as_str).collect();
+    match base(&seg[0]) {
+        "adb" => adb_request(&args).is_some_and(|r| {
+            ["install", "install-multiple", "uninstall", "shell", "push", "pull", "exec-out", "logcat", "reboot", "root", "unroot",
+             "forward", "reverse", "bugreport", "emu", "sync", "remount"].contains(&r[0])
+        }),
+        "gradle" | "gradlew" => args.iter().any(|a| {
+            let task = a.rsplit(':').next().unwrap_or(a);
+            ["connected", "install", "uninstall"].iter().any(|t| task.strip_prefix(t).is_some_and(|r| r.starts_with(|c: char| c.is_ascii_uppercase())))
+        }),
+        _ => false,
+    }
+}
+
+/// The command uses an Android emulator that belongs to another session, or could.
+fn other_sessions_emulator(cfg: &Config, command: &str, session: &str) -> Option<String> {
+    // Inside `heavy run` too, where opening one is fine but closing another session's isn't.
+    if let Some(why) = every_part(command, 0).iter().filter(|s| base(&s[0]) != "emulator").find_map(|s| emulator_problem(s)) {
+        return Some(why);
+    }
+    let named = command.contains("emulator-55");
+    let vague = !command.contains("ANDROID_SERIAL=") && std::env::var_os("ANDROID_SERIAL").is_none()
+        && every_part(command, 0).iter().any(|s| any_android(s));
+    if !named && !vague {
+        return None; // the usual case: skip reading the database
+    }
+    let others: Vec<_> = sims::claimed_by_other(cfg, session).ok()?.into_iter().filter(|c| c.serial.is_some()).collect();
+    if named {
+        // `heavy sim done` itself says whose it is, and reading a log or a note about it does no harm.
+        let harmless = |s: &[String]| {
+            let prog = base(&s[0]);
+            (prog == "heavy" && s.get(1).is_some_and(|a| a == "sim"))
+                || ["cat", "less", "head", "tail", "grep", "rg", "ls", "echo", "git", "gh"].contains(&prog)
+        };
+        let words: Vec<String> = segments(command)?.into_iter().filter(|s| !harmless(s)).flatten().collect();
+        let has = |serial: &str| words.iter().any(|w| w.match_indices(serial).any(|(i, _)| {
+            !w[i + serial.len()..].starts_with(|c: char| c.is_ascii_digit())
+        }));
+        if let Some(c) = others.iter().find(|c| c.serial.as_deref().is_some_and(has)) {
+            return Some(not_yours(c));
+        }
+    }
+    (vague && !others.is_empty()).then(|| "This doesn't say which Android device to use, so it could use another session's emulator. \
+        Put ANDROID_SERIAL=<serial> in front of it, or use `adb -s <serial>`, with the serial that `heavy sim get --device android` \
+        printed for you. For a phone connected by cable: `adb -d`.".to_string())
 }
 
 /// The command names a simulator that belongs to another session.
@@ -215,7 +330,7 @@ fn other_sessions_sim(cfg: &Config, command: &str, session: &str) -> Option<Stri
     if !vague && !words.iter().any(named) {
         return None; // the usual case: skip reading the database
     }
-    let others = sims::claimed_by_other(cfg, session).ok()?;
+    let others: Vec<_> = sims::claimed_by_other(cfg, session).ok()?.into_iter().filter(|c| !c.android()).collect();
     if let Some(c) = others.iter().find(|c| words.iter().any(|w| w.contains(&c.udid.to_uppercase()))) {
         return Some(not_yours(c));
     }
@@ -298,6 +413,9 @@ fn check(cfg: &Config, agent: Agent, command: &str, background: bool, depth: usi
         let prog = base(first);
         if let Some(why) = sim_problem(seg) {
             return block(prog, "would open, close or wipe a simulator without Heavy", why);
+        }
+        if let Some(why) = emulator_problem(seg) {
+            return block(prog, "would open or close an Android emulator without Heavy", why);
         }
         if prog == "heavy" {
             let sub = seg.get(1).map_or("", String::as_str);
@@ -392,6 +510,8 @@ fn objects(cfg: &Config, agent: Agent) -> bool {
         command_in(tool, &input).and_then(|c| {
             check(cfg, agent, &c, background, 0).or_else(|| {
                 block("simctl", "could touch another session's simulator", other_sessions_sim(cfg, &c, &session)?)
+            }).or_else(|| {
+                block("adb", "could touch another session's emulator", other_sessions_emulator(cfg, &c, &session)?)
             })
         })
     };

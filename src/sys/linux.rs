@@ -145,6 +145,16 @@ pub fn processes() -> io::Result<Procs> {
     Ok(all)
 }
 
+/// Every program running now, with its arguments.
+pub fn command_lines() -> io::Result<Vec<(i32, String)>> {
+    Ok(std::fs::read_dir("/proc")?.flatten().filter_map(|entry| {
+        let pid = entry.file_name().to_str()?.parse().ok()?;
+        let line = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        let line = String::from_utf8_lossy(&line).replace('\0', " ").trim().to_string();
+        (!line.is_empty()).then_some((pid, line))
+    }).collect())
+}
+
 /// Apple's simulators only run on a Mac.
 pub fn simulators() -> io::Result<Vec<(i32, String)>> {
     Ok(vec![])

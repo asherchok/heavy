@@ -30,6 +30,10 @@ pub struct Config {
     pub sessions: PathBuf,
     /// Tests use a pretend simctl, and shorten how long unused simulators stay open.
     pub simctl: Option<PathBuf>,
+    /// Android's SDK, if its emulator is installed. Tests use a pretend one.
+    pub android: Option<PathBuf>,
+    pub user_home: PathBuf,
+    pub test: bool,
     pub sim_speed: f64,
     /// After a simulator closed for a waiting job, no new one opens for this long, so the job gets the memory.
     pub made_way: f64,
@@ -56,6 +60,8 @@ impl Config {
         let sessions = std::env::var_os("HEAVY_SESSIONS").filter(|_| test).map(PathBuf::from).unwrap_or_else(|| {
             PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".claude/sessions")
         });
+        let user_home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+        let android = if test { std::env::var_os("HEAVY_ANDROID").map(PathBuf::from) } else { crate::android::sdk(&user_home) };
         let chosen = std::fs::read_to_string(home.join("together")).ok().and_then(|t| t.trim().parse().ok());
         Config {
             together: Some(chosen.unwrap_or(knob("HEAVY_TOGETHER", 0.0) as usize)).filter(|n| *n > 0),
@@ -63,6 +69,9 @@ impl Config {
             home,
             sessions,
             simctl: std::env::var_os("HEAVY_SIMCTL").filter(|_| test).map(PathBuf::from),
+            android,
+            user_home,
+            test,
             sim_speed: knob("HEAVY_SIM_SPEED", 1.0),
             made_way: knob("HEAVY_MADE_WAY", 60.0),
             poll: knob("HEAVY_POLL", 2.0),

@@ -176,9 +176,10 @@ fn view(cfg: &Config, procs: &Procs, jobs: &[Job], remembered: &Remembered, sims
     let by_id: HashMap<&str, &Session> = sessions.values().map(|s| (s.id.as_str(), s)).collect();
     // Simulators detach from whoever opened them, so go by Heavy's notes: pid -> (label, session id).
     let mut in_sim: HashMap<i32, (String, Option<String>)> = HashMap::new();
-    for (root, udid) in sys::simulators()? {
+    let droids = crate::android::running(cfg)?.into_iter().map(|o| (o.pid, o.avd, "Android emulator"));
+    for (root, udid, what) in sys::simulators()?.into_iter().map(|(pid, udid)| (pid, udid, "Simulator")).chain(droids) {
         let sim = sims.iter().find(|s| s["udid"] == udid.as_str());
-        let label = format!("Simulator: {}", sim.and_then(|s| s["name"].as_str()).unwrap_or("unknown"));
+        let label = format!("{what}: {}", sim.and_then(|s| s["name"].as_str()).unwrap_or("unknown"));
         let user = sim.filter(|s| matches!(s["state"].as_str(), Some("booting" | "in_use" | "away")));
         for pid in tree(root, procs).into_keys() {
             in_sim.insert(pid, (label.clone(), user.and_then(|s| s["session"].as_str().map(String::from))));
