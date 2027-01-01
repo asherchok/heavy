@@ -420,7 +420,9 @@ class Install(Base):
         self.assertTrue(rules.startswith(self.RULES))
         self.assertIn("always call it Heavy, in bold", rules)
         self.assertNotIn("{GB}", rules)
-        self.assertEqual("heavy sim get" in rules, sys.platform == "darwin")
+        self.assertIn("ANDROID_SERIAL=<serial>", rules)
+        for apples in ("iPhone", "visionOS", "UDID"):  # only a Mac has those
+            self.assertEqual(apples in rules, sys.platform == "darwin", apples)
         self.assertEqual("this Mac" in rules, sys.platform == "darwin")
         self.assertEqual(list(json.loads(settings)), ["zeta", "hooks", "alpha"])
         self.assertEqual(len(json.loads(settings)["hooks"]["PreToolUse"]), 2)
