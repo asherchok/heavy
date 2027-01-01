@@ -332,7 +332,7 @@ class Base(unittest.TestCase):
 
     def cli(self, *args, **kw):
         p = self.start(*args, **kw)
-        out, err = p.communicate(timeout=60)
+        out, err = p.communicate(timeout=180 if sys.platform == "win32" else 60)
         return p.returncode, out, err
 
     def status(self):
@@ -2260,7 +2260,7 @@ class WindowsInstall(Base):
         def answers(agent):
             for run in runs[agent]:
                 p = subprocess.run(run, input=json.dumps(payloads[agent]), env=self.env, cwd=self.home + "/.gemini/config",
-                                   stdout=subprocess.PIPE, universal_newlines=True, timeout=60)
+                                   stdout=subprocess.PIPE, universal_newlines=True, timeout=180)  # PowerShell can take a minute on GitHub
                 yield p.returncode, p.stdout.strip()
         for agent in runs:
             for code, out in answers(agent):
