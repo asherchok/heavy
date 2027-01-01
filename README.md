@@ -4,21 +4,40 @@
 
 Heavy stops AI coding sessions from running your computer out of memory.
 
+**[Download for Mac](https://github.com/asherchok/heavy/releases/latest/download/Heavy.dmg)** ·
+[Linux](#install) · [Website](https://asherchok.com/projects/heavy/)
+
 When several agents each start a big build, emulator or local model, every job is fine alone, but
 together they fill the memory. With Heavy, sessions ask first. Big jobs run side by side for as long as they fit in
-memory, and the rest wait their turn.
+memory, and the rest wait their turn. Once it's set up, your agents do the asking, so you can mostly forget it's there.
 
-**Status:** early. It works on Mac and Linux. It has had the most use on one 36 GB Apple silicon Mac; on Linux it
-passes the same tests but is new, and so is the Linux app. Windows isn't supported yet.
+<p align="center"><img src="docs/app.png" width="820" alt="The Jobs screen in Heavy's Mac app. Two builds are running, and a third waits because there isn't enough memory for it yet."></p>
+
+**Status:** beta. Used daily on one 36 GB Mac; Linux support is newer, and there's no Windows version yet.
+
+## Does it help?
+
+Five simulated agents, each running real builds of its own app on the same 36 GB Mac:
+
+| | With Heavy | Without Heavy |
+|---|---|---|
+| Written to swap | **0 GB** | 17.9 GB |
+| Time macOS was short of memory | **0 min** | 19.5 min |
+| Least memory available | **5.8 GB** | 0 GB |
+| First build ready, on average | **30 min** | 44 min |
+| All 20 steps done | 64 min | 69 min |
+
+This is one run of each side, with Heavy 0.9.9, so treat small differences, such as the total time, as luck.
 
 ## What it does
 
+- **Shares simulators.** Five agents don't need five iPhones. On a Mac, sessions take turns with open iOS, iPadOS,
+  watchOS and visionOS simulators, and never use the same one at once.
 - **Checks real memory** before starting a job, and leaves 3 GB free. Change that with `heavy reserve 6G`, or in the app's Settings.
 - **Runs as many jobs together as fit in memory.** Performance tests can ask to run alone.
 - **Keeps the line fair.** Small jobs may slip ahead, but not forever: after 10 minutes, only those that
   won't delay a waiting big job still can.
 - **Learns from earlier runs** of the same command, in case an estimate was too low or too high.
-- **Shares iOS, iPadOS, watchOS and visionOS simulators** between sessions, on a Mac.
 - **Spots deadlocks**, jobs that outgrow their estimate, and repeated crashes.
 - **Explains itself.** `heavy log` shows what it decided and why.
 - **Asks you** when a job can't fit, instead of guessing.
