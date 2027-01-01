@@ -50,7 +50,7 @@ public sealed partial class SettingsScreen : UserControl, IScreen
     {
         changing = true;
         Show();
-        await monitor.Use([agent.Key], on);
+        await monitor.Use(new List<string> { agent.Key }, on);
         changing = false;
         Show();
     }

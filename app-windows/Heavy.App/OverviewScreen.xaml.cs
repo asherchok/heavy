@@ -65,7 +65,7 @@ public sealed partial class OverviewScreen : UserControl, IScreen
     private async void NotNow(object sender, RoutedEventArgs e)
     {
         NotNowButton.IsEnabled = false;
-        await monitor.Use([.. monitor.Agents.Where(a => a.IsUndecided).Select(a => a.Key)], on: false);
+        await monitor.Use(monitor.Agents.Where(a => a.IsUndecided).Select(a => a.Key).ToList(), on: false);
         NotNowButton.IsEnabled = true;
     }
 }
