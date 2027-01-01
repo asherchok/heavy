@@ -7,8 +7,8 @@ Made for GitHub's computers: it changes the theme and other display settings of 
 param([Parameter(Mandatory)][string]$App, [Parameter(Mandatory)][string]$Pretend, [Parameter(Mandatory)][string]$Out)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing, System.Windows.Forms
-Add-Type -ReferencedAssemblies System.Drawing.Common, System.Drawing.Primitives, System.Runtime.InteropServices -TypeDefinition @'
-using System; using System.Drawing; using System.Runtime.InteropServices; using System.Text;
+Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices; using System.Text;
 public static class Win {
     [StructLayout(LayoutKind.Sequential)] public struct Box { public int Left, Top, Right, Bottom; }
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct Contrast { public int Size, Flags; public string Scheme; }
@@ -19,7 +19,7 @@ public static class Win {
     [DllImport("user32")] public static extern bool IsWindowVisible(IntPtr w);
     [DllImport("user32")] public static extern bool GetWindowRect(IntPtr w, out Box b);
     [DllImport("user32")] public static extern bool SetWindowPos(IntPtr w, IntPtr after, int x, int y, int cx, int cy, uint f);
-    [DllImport("user32")] static extern bool PrintWindow(IntPtr w, IntPtr dc, uint f);
+    [DllImport("user32")] public static extern bool PrintWindow(IntPtr w, IntPtr dc, uint f);
     [DllImport("user32")] public static extern bool SetProcessDpiAwarenessContext(IntPtr c);
     [DllImport("user32", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string c, string t);
     [DllImport("user32", CharSet = CharSet.Unicode)] public static extern bool PostMessage(IntPtr w, uint m, IntPtr a, IntPtr b);
@@ -30,13 +30,6 @@ public static class Win {
         EnumWindows((w, x) => { uint p; GetWindowThreadProcessId(w, out p); var s = new StringBuilder(200); GetClassName(w, s, 200);
             if (p == process && s.ToString() == kind) { found = w; return false; } return true; }, IntPtr.Zero);
         return found;
-    }
-    public static void Photo(IntPtr w, string file) {
-        Box b; GetWindowRect(w, out b);
-        using (var picture = new Bitmap(b.Right - b.Left, b.Bottom - b.Top)) {
-            using (var g = Graphics.FromImage(picture)) { var dc = g.GetHdc(); PrintWindow(w, dc, 2); g.ReleaseHdc(dc); }
-            picture.Save(file, System.Drawing.Imaging.ImageFormat.Png);
-        }
     }
     public static void Tell(string what) { IntPtr r; SendMessageTimeout((IntPtr)0xFFFF, 0x1A, IntPtr.Zero, what, 2, 2000, out r); }
     public static void SetContrast(bool on) { var c = new Contrast { Flags = on ? 1 : 0, Scheme = null }; c.Size = Marshal.SizeOf(c); SystemParametersInfo(0x43, c.Size, ref c, 3); }
@@ -72,7 +65,14 @@ function Open-App([string]$screen = 'overview', [string]$mood = '') {
 }
 function Close-App { if ($script:process -and -not $script:process.HasExited) { $script:process.Kill(); $script:process.WaitForExit() } }
 function Size([int]$width, [int]$height) { [void][Win]::SetWindowPos($script:window, [IntPtr]::Zero, 0, 0, $width, $height, 0x14); Start-Sleep 1 }
-function Photo([string]$name) { [Win]::Photo($script:window, "$Out\$name.png") }
+function Photo([string]$name) {
+    $box = [Win+Box]::new()
+    [void][Win]::GetWindowRect($script:window, [ref]$box)
+    $picture = [Drawing.Bitmap]::new($box.Right - $box.Left, $box.Bottom - $box.Top)
+    $g = [Drawing.Graphics]::FromImage($picture)
+    $dc = $g.GetHdc(); [void][Win]::PrintWindow($script:window, $dc, 2); $g.ReleaseHdc($dc); $g.Dispose()
+    $picture.Save("$Out\$name.png"); $picture.Dispose()
+}
 function Desktop([string]$name) {
     $all = [Windows.Forms.SystemInformation]::VirtualScreen
     $picture = [Drawing.Bitmap]::new($all.Width, $all.Height)
