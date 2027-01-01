@@ -30,10 +30,13 @@ Unreal, Docker builds, local AI models, 3D or image generation, model training.
   `heavy off`, `heavy uninstall`, or cancelling another session's job. Never call your own work urgent.
 - Request what you need up front. Don't hold one heavy resource while waiting for another.
 - After a long wait, check the code hasn't changed in a way that makes the result out of date.
-- iOS, iPadOS, watchOS and visionOS simulators are shared through Heavy too. Don't boot or shut one down
-  yourself, and don't open the Simulator window unless the user wants to see it:
+- Simulators and emulators are shared through Heavy too: iOS, iPadOS, watchOS, visionOS and Android. Don't
+  start or close one yourself, and don't open its window unless the user wants to see it:
   - `heavy sim get` prints the UDID of one to use. Add `--device "iPhone 17 Pro"` or `--os 27.2` only if
     it matters: the looser the request, the sooner you get one. Always use that UDID, never `booted`.
+  - Android: `heavy sim get --device android`, or a model such as `"Pixel 9"`, prints a serial such as `emulator-5584`.
+    Use `adb -s <serial>`, and put `ANDROID_SERIAL=<serial>` before Gradle and other tools, which may otherwise use every open
+    emulator. It has no window; take screenshots with adb. The points below work the same, with the serial as the UDID.
   - Exit code 6 means none is free. Heavy says who has what, so choose: `--wait` (in the background),
     ask for a broader model, or do other work first.
   - As soon as you stop using it, `heavy sim done <udid>`. If you will return, add `--back 20m`; also add

@@ -3,6 +3,7 @@
 //! One heavy job runs at a time, and only when the memory it needs is available. State lives in
 //! ~/.heavy/queue.db. There is no background service: each waiting `heavy run` checks the queue itself.
 mod agents;
+mod android;
 mod config;
 mod hook;
 mod install;
@@ -142,7 +143,7 @@ enum Cmd {
     Together { most: Option<usize> },
     /// Show which commands Heavy looks out for, and where to add your own
     Commands,
-    /// Share iOS simulators: get one, say when you are done, see who has what
+    /// Share iOS simulators and Android emulators: get one, say when you are done, see who has what
     Sim {
         #[command(subcommand)]
         cmd: sims::SimCmd,
@@ -734,8 +735,8 @@ fn main() {
         Cmd::Reserve { size } => reserve(&cfg, size.as_deref()),
         Cmd::Together { most } => together(&cfg, most),
         Cmd::Commands => rules::show(&cfg),
-        Cmd::Sim { .. } if !cfg!(target_os = "macos") && cfg.simctl.is_none() => {
-            say("Apple's simulators need a Mac with Xcode");
+        Cmd::Sim { .. } if !sims::has_apple(&cfg) && cfg.android.is_none() => {
+            say("there are no simulators here: Android's emulator isn't installed, and Apple's simulators need a Mac with Xcode");
             Ok(EX_USAGE)
         }
         Cmd::Sim { cmd } => sims::run(&cfg, cmd),

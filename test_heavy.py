@@ -1339,6 +1339,535 @@ class SimHook(SimBase):
         self.assertIn("another session", self.ask("two", tool, action="screenshot", device=udid("C")))
 
 
+FAKE_EMULATOR = r"""#!/bin/bash
+sdk="$(cd "$(dirname "$0")/.." && pwd -P)"
+echo "emulator $*" >> "$sdk/log"
+if [ -e "$sdk/fail" ]; then
+  echo "INFO    | starting"; echo "ERROR   | Not enough space to create userdata partition"; exit 1
+fi
+exec "$sdk/emulator/qemu-system-fake" "$@"
+"""
+FAKE_QEMU = r"""#!/bin/bash
+sdk="$(cd "$(dirname "$0")/.." && pwd -P)"
+port=5554
+while [ $# -gt 0 ]; do [ "$1" = -port ] && port=$2; shift; done
+me="$sdk/run/emulator-$port"
+rm -f "$me.off"
+sleep 0.3
+echo $$ > "$me"
+while [ -d "$sdk" ] && [ ! -e "$me.off" ]; do sleep 0.1; done
+rm -f "$me" "$me.off"
+"""
+FAKE_ADB = r"""#!/bin/bash
+sdk="$(cd "$(dirname "$0")/.." && pwd -P)"
+echo "adb $*" >> "$sdk/log"
+[ "$1" = -s ] && [ -e "$sdk/run/$2" ] && kill -0 "$(cat "$sdk/run/$2")" 2>/dev/null || { echo "error: device not found" >&2; exit 1; }
+case "$3 $4 $5" in
+  "shell getprop sys.boot_completed") [ -e "$sdk/never-ready" ] || echo 1 ;;
+  "shell reboot -p") [ -e "$sdk/ignore-poweroff" ] || touch "$sdk/run/$2.off" ;;
+esac
+"""
+
+
+class AndroidBase(SimBase):
+    """Emulator sharing, with a pretend SDK and pretend devices. Real ones are never looked at."""
+    avds = ("Pixel_9", "Small_Phone", "Pixel_Tablet", "Wear_Round")
+    #        model, API level, kind of image, width, height, density, memory
+    shapes = {"Pixel_9": ("pixel_9", 35, "google_apis_playstore", 1080, 2424, 420, "1536M"),
+              "Small_Phone": ("small_phone", 34, "google_apis", 720, 1280, 320, "2G"),
+              "Pixel_Tablet": ("pixel_tablet", 34, "google_apis", 2560, 1600, 320, "2048"),
+              "Wear_Round": ("wearos_large_round", 33, "android-wear", 454, 454, 320, "512M"),
+              "Big_Phone": ("pixel_8_pro", 33, "google_apis", 1344, 2992, 480, "6G")}
+
+    def setUp(self):
+        super().setUp()
+        for name in ("ANDROID_HOME", "ANDROID_SDK_ROOT", "ANDROID_SERIAL", "ANDROID_USER_HOME"):
+            self.env.pop(name, None)
+        self.sdk = self.dir + "/sdk"
+        self.env.update(HEAVY_ANDROID=self.sdk, ANDROID_AVD_HOME=self.dir + "/avd")
+        self.addCleanup(self.kill_emulators)
+        for folder in ("sdk/emulator", "sdk/platform-tools", "sdk/run", "avd"):
+            os.makedirs(self.dir + "/" + folder)
+        for path, text in (("emulator/emulator", FAKE_EMULATOR), ("emulator/qemu-system-fake", FAKE_QEMU), ("platform-tools/adb", FAKE_ADB)):
+            with open(self.sdk + "/" + path, "w") as f:
+                f.write(text)
+            os.chmod(self.sdk + "/" + path, 0o755)
+        for name in self.avds:
+            self.add_avd(name, *self.shapes[name])
+
+    def tearDown(self):
+        self.kill_emulators()
+        super().tearDown()
+
+    def add_avd(self, name, model, api, tag, width, height, density, ram):
+        folder = "%s/avd/%s.avd" % (self.dir, name)
+        os.mkdir(folder)
+        with open("%s/avd/%s.ini" % (self.dir, name), "w") as f:
+            f.write("avd.ini.encoding=UTF-8\npath=%s\ntarget=android-%d\n" % (folder, api))
+        with open(folder + "/config.ini", "w") as f:
+            f.write("hw.device.name=%s\nhw.lcd.width=%d\nhw.lcd.height=%d\nhw.lcd.density=%d\nhw.ramSize=%s\ntag.id=%s\n"
+                    "image.sysdir.1=system-images/android-%d/%s/arm64-v8a/\n" % (model, width, height, density, ram, tag, api, tag))
+
+    def emulators(self):
+        """Name -> pid of this test's pretend emulators."""
+        out = subprocess.run(["ps", "-axwwo", "pid=,args="], stdout=subprocess.PIPE, universal_newlines=True).stdout
+        return {m.group(2): int(m.group(1)) for m in
+                re.finditer(r"(?m)^ *(\d+) .*%s/emulator/qemu-system-fake .*?-avd (\S+)" % re.escape(self.sdk), out)}
+
+    def kill_emulators(self):
+        for _ in range(3):  # one may just be starting
+            for pid in self.emulators().values():
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            time.sleep(0.05)
+
+    def user_opens(self, name):
+        p = subprocess.Popen([self.sdk + "/emulator/emulator", "-avd", name, "-port", "5554"], env=self.env, start_new_session=True,
+                             stdout=subprocess.DEVNULL)
+        self.addCleanup(lambda: (p.poll() is None and p.kill(), p.wait()))
+        self.until(lambda: os.path.exists(self.sdk + "/run/emulator-5554"), "the user's emulator opening")
+
+    def droid(self, session, *args):
+        """The serial, or the exit code if there is none, and what Heavy said."""
+        code, out, err = self.cli("sim", "get", *(args if "--device" in args else ("--device", "android") + args), session=session)
+        return (out.strip() if code == 0 else code), err
+
+    def finish(self, session, which, *args):
+        code, _, err = self.cli("sim", "done", which, *args, session=session)
+        self.assertEqual(code, 0, err)
+        return err
+
+    def listed(self):
+        return {s["name"]: s for s in json.loads(self.cli("sim", "list", "--json")[1])}
+
+    def states(self):
+        return {name: s["state"] for name, s in self.listed().items()}
+
+    def sdklog(self, word=""):
+        if not os.path.exists(self.sdk + "/log"):
+            return []
+        with open(self.sdk + "/log") as f:
+            return [line for line in f.read().splitlines() if word in line]
+
+    def opened(self):
+        return [line.split()[2] for line in self.sdklog("emulator -avd")]
+
+
+class AndroidSharing(AndroidBase):
+    def test_a_free_one_is_reused(self):
+        serial, err = self.droid("one")
+        self.assertRegex(str(serial), r"^emulator-55\d\d$", err)
+        self.assertIn("ANDROID_SERIAL=" + serial, err)
+        self.finish("one", serial)
+        again, err = self.droid("two")
+        self.assertEqual(again, serial, err)
+        self.assertEqual(self.opened(), ["Pixel_9"])
+        for flag in ("-no-window", "-no-snapshot", "-port " + serial[-4:]):
+            self.assertIn(flag, self.sdklog("emulator -avd")[0])
+
+    def test_with_room_a_second_session_gets_its_own(self):
+        first, second = self.droid("one")[0], self.droid("two")[0]
+        self.assertEqual(self.opened(), ["Pixel_9", "Small_Phone"])
+        self.assertEqual(len({first, second}), 2)
+        self.assertEqual(self.droid("one")[0], first)  # asking again gives the same one
+        self.assertEqual({n: (s["serial"], s["session"]) for n, s in self.listed().items()},
+                         {"Pixel_9": (first, "one"), "Small_Phone": (second, "two")})
+
+    def test_simultaneous_requests_never_share(self):
+        ps = [self.start("sim", "get", "--device", "android", session=s) for s in ("one", "two", "three")]
+        got = [p.communicate(timeout=60) for p in ps]
+        self.assertEqual([p.returncode for p in ps], [0, 0, 0], got)
+        self.assertEqual(len({out for out, _ in got}), 3, got)
+        self.assertEqual(sorted(self.opened()), ["Pixel_9", "Pixel_Tablet", "Small_Phone"])
+
+    def test_done_by_serial_and_by_name(self):
+        serial = self.droid("one")[0]
+        code, _, err = self.cli("sim", "done", serial, session="two")
+        self.assertEqual(code, 2)
+        self.assertIn("isn't yours", err)
+        self.finish("one", serial)
+        self.assertEqual(self.states(), {"Pixel_9": "done"})
+        self.assertEqual(self.droid("one")[0], serial)
+        self.finish("one", "pixel_9", "--back", "20m")
+        self.assertEqual(self.states(), {"Pixel_9": "away"})
+        self.assertEqual(self.droid("one", "--device", "Pixel_9")[0], serial)
+        self.finish("one", "Pixel_9", "--close")
+        self.until(lambda: not self.emulators(), "it closing")
+        self.assertEqual(self.sdklog("reboot -p"), ["adb -s %s shell reboot -p" % serial])
+
+    def test_devices_in_the_usual_folder(self):
+        os.mkdir(self.dir + "/.android")
+        os.rename(self.dir + "/avd", self.dir + "/.android/avd")
+        for name in self.avds:  # they say where they are in full
+            path = "%s/.android/avd/%s.ini" % (self.dir, name)
+            with open(path) as f:
+                text = f.read()
+            with open(path, "w") as f:
+                f.write(text.replace(self.dir + "/avd", self.dir + "/.android/avd"))
+        del self.env["ANDROID_AVD_HOME"]
+        self.env["HOME"] = self.dir
+        self.assertRegex(str(self.droid("one")[0]), "^emulator-")
+
+
+class AndroidMatching(AndroidBase):
+    def pick(self, *args):
+        """Which device a request gets. It is closed again at once."""
+        serial, err = self.droid("one", *args)
+        self.assertRegex(str(serial), "^emulator-", "%s: %s" % (args, err))
+        name = next(n for n, s in self.listed().items() if s["serial"] == serial)
+        self.finish("one", serial, "--close")
+        self.until(lambda: not self.emulators() and not self.states(), "%s closing" % name)
+        return name
+
+    def test_model_shape_and_version(self):
+        for args, name in [(("--device", "android"), "Pixel_9"), (("--device", "android tablet"), "Pixel_Tablet"),
+                           (("--device", "android watch"), "Wear_Round"), (("--device", "Pixel 9"), "Pixel_9"),
+                           (("--device", "small_phone"), "Small_Phone"), (("--os", "15"), "Pixel_9"), (("--os", "35"), "Pixel_9"),
+                           (("--os", "14"), "Small_Phone"), (("--device", "android tablet", "--os", "34"), "Pixel_Tablet")]:
+            self.assertEqual(self.pick(*args), name, args)
+
+
+class AndroidChoices(AndroidBase):
+    def test_no_match_says_what_there_is(self):
+        for args in [("--device", "android tv"), ("--os", "11"), ("--device", "Pixel 9", "--os", "34"), ("--os", "33")]:
+            code, err = self.droid("one", *args)  # the only one with 33 is the watch
+            self.assertEqual(code, 2, (args, err))
+            self.assertIn("Pixel_9 (pixel 9, Android 15 (API 35))", err)
+            self.assertIn("ask the user before downloading", err)
+        self.assertEqual(self.opened(), [])
+
+    def test_plain_android_never_gives_a_watch(self):
+        for s in ("one", "two", "three"):
+            self.assertRegex(str(self.droid(s)[0]), "^emulator-")
+        code, err = self.droid("one", "--another")
+        self.assertEqual(code, 6, err)
+        self.assertNotIn("Wear_Round", self.opened())
+
+
+class AndroidTight(AndroidBase):
+    knobs = {"HEAVY_PARK": "1.5"}
+    avds = ("Pixel_9",)
+
+    def test_only_one_and_it_is_in_use(self):
+        os.makedirs(self.sdk + "/system-images/android-35/google_apis/arm64-v8a")
+        serial = self.droid("one")[0]
+        code, err = self.droid("two")
+        self.assertEqual(code, 6, err)
+        self.assertIn('Pixel_9 (Android 15 (API 35)): in use by "One"', err)
+        self.assertIn('avdmanager create avd -n <name> -k "system-images;android-35;google_apis;arm64-v8a"', err)
+        self.assertIn("ask them first", err)
+        w = self.start("sim", "get", "--device", "android", "--wait", session="two")
+        time.sleep(1)
+        self.assertIsNone(w.poll())
+        self.finish("one", serial)
+        self.assertEqual(w.communicate(timeout=30)[0].strip(), serial)
+        self.assertEqual(self.listed()["Pixel_9"]["session"], "two")
+
+    def test_a_phone_is_not_made_from_a_watch_image(self):
+        for image in ("android-35/google_apis", "android-36/android-wear"):
+            os.makedirs("%s/system-images/%s/arm64-v8a" % (self.sdk, image))
+        self.droid("one")
+        self.assertIn('"system-images;android-35;google_apis;arm64-v8a"', self.droid("two")[1])
+
+    def test_simultaneous_requests_for_the_only_one(self):
+        ps = [self.start("sim", "get", "--device", "android", session=s) for s in ("one", "two", "three")]
+        for p in ps:
+            p.communicate(timeout=60)
+        self.assertEqual(sorted(p.returncode for p in ps), [0, 6, 6])
+        self.assertEqual(self.opened(), ["Pixel_9"])
+
+
+class AndroidRoom(AndroidBase):
+    avds = ("Pixel_9",)
+
+    def test_memory_follows_the_devices_own_setting(self):
+        self.add_avd("Big_Phone", *self.shapes["Big_Phone"])
+        self.memory(6)  # 3.5 GB and the 3 GB margin don't fit
+        code, err = self.droid("one")
+        self.assertEqual(code, 6)
+        self.assertIn("opening another needs 3.5 GB", err)
+        self.memory(9)
+        code, err = self.droid("one", "--device", "Pixel 8 Pro")
+        self.assertEqual(code, 6)
+        self.assertIn("opening another needs 7.0 GB", err)
+        self.memory(13)
+        self.assertRegex(str(self.droid("one", "--device", "Pixel 8 Pro")[0]), "^emulator-")
+        code, err = self.droid("two")  # it hasn't used its 7 GB yet
+        self.assertEqual(code, 6)
+        self.assertIn("7.0 GB of it already promised", err)
+        self.memory(14)
+        self.assertRegex(str(self.droid("two")[0]), "^emulator-")
+
+    def test_room_for_the_one_that_would_open(self):
+        self.add_avd("Big_Phone", *self.shapes["Big_Phone"])
+        self.droid("one")  # the first choice, and small
+        self.memory(12)
+        code, err = self.droid("two")
+        self.assertEqual(code, 6, err)
+        self.assertIn("opening another needs 7.0 GB", err)
+        self.assertEqual(self.opened(), ["Pixel_9"])
+
+    def test_a_finished_one_is_closed_to_make_room(self):
+        self.add_avd("Pixel_Tablet", *self.shapes["Pixel_Tablet"])
+        serial = self.droid("one")[0]
+        self.finish("one", serial)
+        self.memory(5)
+        w = self.start("sim", "get", "--device", "android tablet", "--wait", session="two")
+        self.until(lambda: self.sdklog("reboot -p") and not self.emulators(), "the finished one closing")
+        self.memory(20)
+        self.assertRegex(w.communicate(timeout=30)[0], "^emulator-")
+        self.assertEqual(self.opened(), ["Pixel_9", "Pixel_Tablet"])
+
+
+class AndroidNotes(AndroidBase):
+    knobs = {"HEAVY_SIM_SPEED": "0.005"}  # unused ones close after 3 s, not 10 min
+
+    def test_idle_one_is_powered_off(self):
+        serial = self.droid("one")[0]
+        self.finish("one", serial)
+        self.until(lambda: not self.emulators(), "the helper closing it", 15)
+        self.assertEqual(self.sdklog("reboot -p"), ["adb -s %s shell reboot -p" % serial])
+        self.until(lambda: self.states() == {}, "its note going away")
+        self.assertIn("closed: nobody used it", self.cli("sim", "log")[1])
+
+    def test_one_that_ignores_the_power_off_is_stopped(self):
+        open(self.sdk + "/ignore-poweroff", "w").close()
+        self.finish("one", self.droid("one")[0], "--close")
+        time.sleep(2)  # the helper looks several times
+        self.assertEqual((self.states(), list(self.emulators())), ({"Pixel_9": "closing"}, ["Pixel_9"]))
+        self.assertEqual(len(self.sdklog("reboot -p")), 1)
+        db = sqlite3.connect(self.dir + "/h/queue.db", timeout=30)
+        with db:
+            db.execute("UPDATE droids SET since=since-61")  # a minute later
+        db.close()
+        self.until(lambda: not self.emulators(), "it being stopped")
+        self.until(lambda: self.states() == {}, "its note going away")
+
+    def test_the_users_own_emulator_is_left_alone(self):
+        self.user_opens("Pixel_9")
+        code, err = self.droid("one", "--device", "Pixel 9")
+        self.assertEqual(code, 6, err)
+        self.assertIn("opened by the user or outside Heavy", err)
+        serial = self.droid("one")[0]
+        self.assertEqual(self.opened(), ["Pixel_9", "Small_Phone"])
+        self.assertEqual(self.cli("sim", "keep", serial)[0], 0)
+        self.assertEqual(self.cli("sim", "done", "emulator-5554", "--close", session="one")[0], 2)
+        time.sleep(3.5)
+        self.assertEqual(self.states(), {"Pixel_9": "user", "Small_Phone": "user"})
+        self.assertEqual(sorted(self.emulators()), ["Pixel_9", "Small_Phone"])
+        self.assertEqual(self.sdklog("reboot -p"), [])
+
+
+class AndroidSessions(AndroidBase):
+    def test_session_that_ends_frees_its_emulator(self):
+        serial = self.droid("one")[0]
+        os.killpg(self.one.pid, signal.SIGKILL)
+        self.one.wait()
+        self.assertEqual(self.droid("two")[0], serial)
+        self.assertEqual(self.opened(), ["Pixel_9"])
+
+    def test_one_closed_outside_heavy_is_opened_again(self):
+        self.droid("one")
+        os.kill(self.emulators()["Pixel_9"], signal.SIGKILL)
+        self.until(lambda: not self.emulators(), "it ending")
+        self.assertRegex(str(self.droid("one")[0]), "^emulator-")
+        self.assertEqual(self.opened(), ["Pixel_9", "Pixel_9"])
+
+    def test_killed_while_opening(self):
+        open(self.sdk + "/never-ready", "w").close()
+        p = self.start("sim", "get", "--device", "Pixel 9", session="one")
+        self.until(self.emulators, "it opening")
+        p.kill()
+        p.wait()
+        code, err = self.droid("two", "--device", "Pixel 9")
+        self.assertEqual(code, 6, err)
+        self.assertIn('starting up for "One"', err)
+        os.killpg(self.one.pid, signal.SIGKILL)
+        self.one.wait()
+        two = self.start("sim", "get", "--device", "Pixel 9", session="two")
+        time.sleep(1.5)
+        self.assertIsNone(two.poll())  # Android inside it hasn't finished starting
+        os.remove(self.sdk + "/never-ready")
+        out, err = two.communicate(timeout=30)
+        self.assertRegex(out, "^emulator-", err)
+        self.assertEqual(self.opened(), ["Pixel_9"])
+        self.assertEqual(self.listed()["Pixel_9"]["session"], "two")
+
+    def test_opened_again_by_the_user(self):
+        serial = self.droid("one")[0]
+        os.kill(self.emulators()["Pixel_9"], signal.SIGKILL)
+        self.until(lambda: not self.emulators(), "it ending")
+        self.user_opens("Pixel_9")
+        for s in ("one", "two"):
+            code, err = self.droid(s, "--device", "Pixel 9")
+            self.assertEqual(code, 6, err)
+            self.assertIn("opened by the user or outside Heavy", err)
+        self.assertEqual(self.cli("sim", "done", serial, "--close", session="one")[0], 2)
+        self.assertEqual((self.states(), self.sdklog("reboot -p")), ({"Pixel_9": "user"}, []))
+        self.assertIn("Pixel_9", self.emulators())
+
+    def test_shown_under_its_session(self):
+        self.droid("one")
+        self.assertIn(self.emulators()["Pixel_9"], [p["pid"] for p in self.group(self.snap(), "one")["processes"]])
+
+
+class AndroidTrouble(AndroidBase):
+    def test_failed_start(self):
+        open(self.sdk + "/fail", "w").close()
+        code, err = self.droid("one")
+        self.assertEqual(code, 1)
+        self.assertIn("Pixel_9 didn't start: Not enough space to create userdata partition", err)
+        self.assertEqual(self.states(), {})
+        os.remove(self.sdk + "/fail")
+        self.assertRegex(str(self.droid("two")[0]), "^emulator-")
+
+    def test_not_from_inside_a_job(self):
+        ask = ["run", "--mem", "1G", "--", HEAVY, "sim", "get", "--device", "android"]
+        code, out, err = self.cli(*ask, session="one")
+        self.assertEqual(code, 2, err)
+        self.assertIn("can't be opened from inside a Heavy job", out + err)
+        self.assertEqual((self.opened(), self.states()), ([], {}))
+        serial = self.droid("one")[0]  # one that is open already is fine
+        code, out, err = self.cli(*ask, session="one")
+        self.assertEqual((code, out.strip().split("\n")[-1]), (0, serial), err)
+
+    def test_no_sdk(self):
+        del self.env["HEAVY_ANDROID"]
+        code, err = self.droid("one")
+        self.assertEqual(code, 2)
+        self.assertIn("Android's emulator isn't installed here", err)
+        self.assertIn("Ask the user before installing", err)
+        self.assertIn("Android's emulator isn't installed here", self.droid("one", "--device", "Pixel 9")[1])
+        self.assertEqual(self.get("one")[0], "C")  # Apple's still work
+
+    def test_a_session_with_other_folders_keeps_the_notes(self):
+        """ANDROID_AVD_HOME may be set in one session's shell and not in another's, or in the app's."""
+        serial = self.droid("one")[0]
+        usual = self.env["ANDROID_AVD_HOME"]
+        self.env["ANDROID_AVD_HOME"] = self.dir + "/elsewhere"
+        self.assertEqual(self.states(), {"Pixel_9": "in_use"})
+        self.snap()
+        self.env["ANDROID_AVD_HOME"] = usual
+        self.assertEqual(self.states(), {"Pixel_9": "in_use"})
+        self.assertEqual(self.droid("one")[0], serial)
+        self.assertEqual(self.opened(), ["Pixel_9"])
+
+    def test_notes_from_an_older_heavy(self):
+        os.mkdir(self.dir + "/h")
+        db = sqlite3.connect(self.dir + "/h/queue.db")
+        with db:
+            db.execute("CREATE TABLE sims(udid TEXT PRIMARY KEY, name TEXT, os TEXT, opened INT, state TEXT, session TEXT, agent INT, "
+                       "agent_start TEXT, since REAL, until REAL, shared INT DEFAULT 1, booted_at REAL, back_session TEXT, back_until REAL)")
+            db.execute("INSERT INTO sims VALUES(?,'iPhone SE','iOS 27.2',1,'done','old',0,'',?,NULL,1,?,NULL,NULL)",
+                       (udid("C"), time.time() - 5, time.time() - 99))
+        db.close()
+        open(self.dir + "/booted-" + udid("C"), "w").close()
+        ps = [self.start("sim", "get", "--device", "android", session=s) for s in ("one", "two")]  # both upgrade it
+        got = [p.communicate(timeout=60) for p in ps]
+        self.assertEqual([p.returncode for p in ps], [0, 0], got)
+        self.assertEqual(self.states(), {"iPhone SE": "done", "Pixel_9": "in_use", "Small_Phone": "in_use"})
+        self.assertEqual(self.get("three")[0], "C")
+        self.assertEqual(self.simlog(), [])
+        db = sqlite3.connect(self.dir + "/h/queue.db")
+        rows, columns = db.execute("SELECT name FROM sims").fetchall(), db.execute("PRAGMA table_info(sims)").fetchall()
+        db.close()
+        self.assertEqual((rows, len(columns)), ([("iPhone SE",)], 14))  # the older one may still be in use beside this one
+
+
+class AndroidBesideApple(AndroidBase):
+    def test_each_gets_its_own_kind(self):
+        self.assertEqual(self.get("one", "--device", "iPhone")[0], "C")
+        self.assertEqual(self.opened(), [])
+        serial = self.droid("one")[0]
+        self.assertRegex(str(serial), "^emulator-")
+        self.assertEqual(self.states(), {"iPhone SE": "in_use", "Pixel_9": "in_use"})
+        self.done("one", "C")
+        self.finish("one", serial)
+        self.assertEqual(self.droid("two")[0], serial)  # a free one of the other kind doesn't count
+        self.assertEqual(self.get("two", "--device", "iPhone")[0], "C")
+        self.assertEqual(self.get("three", "--device", "watch")[0], "F")
+        self.assertEqual((self.simlog(), self.opened()), (["boot C", "boot F"], ["Pixel_9"]))
+
+    def test_a_full_house_does_not_offer_the_other_kind(self):
+        self.finish("one", self.droid("one")[0], "--back", "20m")
+        self.memory(5)
+        code, err = self.get("two", "--device", "iPhone")
+        self.assertEqual(code, 6, err)
+        self.assertNotIn("Pixel_9", err)
+        self.memory(20)
+        self.assertEqual(self.get("two", "--device", "iPhone")[0], "C")
+        self.done("two", "C", "--back", "20m")
+        self.memory(5)
+        code, err = self.droid("three", "--device", "android tablet")
+        self.assertEqual(code, 6, err)
+        self.assertNotIn("iPhone", err)
+
+
+class AndroidHook(AndroidBase):
+    ask = SimHook.ask
+
+    def bash(self, session, command):
+        return self.ask(session, "Bash", command=command, run_in_background=True)
+
+    def blocked(self, session, why, *commands):
+        for c in commands:
+            self.assertIn(why, self.bash(session, c) or "(allowed)", c)
+
+    def allowed(self, session, *commands):
+        for c in commands:
+            self.assertIsNone(self.bash(session, c), c)
+
+    def test_opening_and_closing(self):
+        self.blocked("one", "heavy sim get --device Pixel_9", "emulator -avd Pixel_9", "nohup emulator @Pixel_9 -no-window &",
+                     self.sdk + "/emulator/emulator -avd Pixel_9 -port 5554", "cd x && bash -c 'emulator -avd Pixel_9'")
+        self.blocked("one", "heavy sim done <serial>", "adb emu kill", "adb -s emulator-5554 emu kill", "adb -s emulator-5554 shell reboot -p")
+        self.blocked("one", "ask the user before stopping it", "adb kill-server", "adb kill-server; adb start-server")
+        self.blocked("one", "heavy sim done <serial>", "adb -s emulator-5554 shell 'reboot -p'")
+        self.blocked("one", "heavy sim get --device android", "flutter emulators --launch x")
+        self.blocked("one", "every session's emulator", "pkill qemu-system-aarch64", "pkill -f qemu-system", "killall emulator")
+        self.allowed("one", "adb -d reboot -p", "flutter emulators", "pkill node")
+        self.allowed("one", "emulator -list-avds", "heavy run --mem 4G --stays-open -- emulator -avd Pixel_9", "adb devices",
+                     "git commit -m 'adb kill-server; adb emu kill'", "adb start-server")
+
+    def test_closing_through_a_job(self):
+        self.blocked("one", "heavy sim done <serial>", "heavy run -- bash -c 'sleep 1; adb emu kill'", "heavy run -- adb emu kill")
+        self.blocked("one", "ask the user before stopping it", "heavy run --mem 1G -- bash -c 'adb kill-server'")
+
+    def test_apples_simulators_are_not_affected(self):
+        self.droid("one")
+        self.assertEqual(self.get("two")[0], "C")
+        self.allowed("two", "xcrun simctl io booted screenshot x", "xcrun simctl install %s builds/Pixel_9/a.app" % udid("C"),
+                     "ls ~/.android/avd/Pixel_9.avd")
+
+    def test_another_sessions_emulator(self):
+        unclear = ["adb install a.apk", "adb install -t a.apk", "adb logcat -d", "adb -P 5038 shell ls", "adb -e install a.apk", "adb shell pm list packages", "cd x && %s/platform-tools/adb install a.apk" % self.sdk,
+                   "heavy run --mem 4G -- ./gradlew connectedAndroidTest", "heavy run -- ./gradlew :app:installDebug",
+                   "heavy run --mem 4G -- bash -c 'cd app && ./gradlew connectedDebugAndroidTest'",
+                   "heavy run -- bash -c 'adb install a.apk'"]
+        self.allowed("two", *unclear)  # nobody has one
+        mine = self.droid("one")[0]
+        self.allowed("one", *unclear)  # nobody else has one
+        self.blocked("two", "doesn't say which Android device", *unclear)
+        self.assertIsNotNone(self.bash("two", "./gradlew connectedAndroidTest"))  # needs Heavy as well
+        self.blocked("two", "to another session", "adb -s %s install a.apk" % mine, "ANDROID_SERIAL=%s adb install a.apk" % mine,
+                     "heavy run -- bash -c 'adb -s %s shell ls'" % mine,
+                     "ANDROID_SERIAL=%s heavy run -- ./gradlew connectedAndroidTest" % mine)
+        self.allowed("two", "adb devices", "adb -d install a.apk", "heavy sim done " + mine, "heavy sim get --device " + mine,
+                     "heavy run -- ./gradlew assembleDebug", "adb version", "ls")
+        self.allowed("two", "cat ~/.heavy/%s.log" % mine, "grep %s notes.txt" % mine, "git commit -m 'try %s'" % mine)
+        own = self.droid("two")[0]
+        self.allowed("two", "adb -s %s install a.apk" % own, "ANDROID_SERIAL=%s adb install a.apk" % own,
+                     "ANDROID_SERIAL=%s heavy run -- ./gradlew connectedAndroidTest" % own,
+                     "heavy run -- bash -c 'ANDROID_SERIAL=%s ./gradlew connectedAndroidTest'" % own,
+                     "heavy run -- bash -c 'adb -s %s shell ls'" % own)
+        self.blocked("two", "doesn't say which Android device", "adb install a.apk")
+        self.blocked("one", "to another session", "adb -s %s install a.apk" % own)
+        self.finish("one", mine, "--back", "20m")
+        self.blocked("two", "to another session", "adb -s %s install a.apk" % mine)  # its app is still on it
+
+
 class InBackground(Base):
     """Agents such as Codex end whatever a command leaves running."""
     def ended_by_tool(self, *args):
