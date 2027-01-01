@@ -935,6 +935,7 @@ class StaysOpen(Base):
         self.state(1, "cancelled")
 
     def test_being_woken_when_it_starts(self):
+        self.env["HEAVY_PARK"] = "15"  # it must still be waiting when there is room
         self.memory(5)
         w = self.start("run", "--mem", "4G", "--", self.emulator())
         self.state(1, "queued")
@@ -2238,6 +2239,8 @@ class WindowsInstall(Base):
 
     @windows
     def test_every_check_runs_in_the_shells_agents_use(self):
+        os.makedirs(self.bin)
+        self.bytes(".local/bin/gemini.cmd", b"")  # or its folder would count as Antigravity's alone
         self.cli("install")
         def hook(name, root, event):
             return json.loads(self.bytes(name))[root][event][0]["hooks"][0]
@@ -2493,7 +2496,8 @@ class WindowsBasics(SimBase):
         root = os.environ["SystemRoot"]
         self.env["PATH"] = "%s\\System32;%s" % (root, root)  # where Linux's would be found
         code, out, err = self.cli("run", "--", "bash", "-c", "echo $OSTYPE; sleep 0.1 && exit 5")
-        self.assertEqual((code, out.strip()), (5, "msys"), err)
+        self.assertEqual(code, 5, err)
+        self.assertIn(out.strip(), ("msys", "cygwin"))  # older and newer Git; Linux's says linux-gnu
 
     def test_arguments_arrive_as_given(self):
         given = ["a b", 'say "hi"', "C:\\some dir\\", "", "100%", "a&b|c", "^", "*.py", "caf\u00e9 \u6587"]
@@ -2832,12 +2836,14 @@ class PowerShellHook(AndroidBase):
         self.assertIn("deny", subprocess.run(HOOK, input=call, env=self.env, stdout=subprocess.PIPE, text=True).stdout)
 
     def test_messages_suit_the_shell(self):
-        self.blocked("heavy run -- pwsh -NoProfile -Command '...'", "gradle build", "bash -c 'gradle build'")
+        shell = "powershell" if sys.platform == "win32" else "pwsh"
+        self.blocked("heavy run -- %s -NoProfile -Command '...'" % shell, "gradle build", "bash -c 'gradle build'")
         self.blocked("heavy run -- bash -c '...'", "gradle build", tool="Bash")
         job = r"heavy.exe run --mem 8G -- powershell -NoProfile -Command 'cd x; .\gradlew build'"
         self.allowed(job)
         self.blocked("run_in_background", job, r"& 'C:\x\heavy.exe' run -- gradle build", background=False)
 
+    @unittest.skipIf(sys.platform == "win32", "Git's bash starts Windows programs too, so there these names count")
     def test_sh_is_unchanged(self):
         self.allowed(r"'C:\x\gradlew.bat' build", "gradlew.bat build", "GRADLE build", "pwsh -c 'gradle build'", tool="Bash")
 

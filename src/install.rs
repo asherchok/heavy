@@ -629,15 +629,15 @@ fn remove_program(program: &Path) -> Res<()> {
 /// How to add the command's folder to the user's PATH, if it isn't there. Keeps %NAMES% in it as they are, and tells
 /// Windows, so that new terminals see it.
 fn path_advice(program: &Path) -> Option<String> {
-    let folder = program.parent()?;
-    let same = |d: PathBuf| d.to_string_lossy().trim_end_matches(['/', '\\']).replace('/', r"\").eq_ignore_ascii_case(&folder.to_string_lossy());
+    let folder = program.parent()?.to_string_lossy().replace('/', r"\");
+    let same = |d: PathBuf| d.to_string_lossy().trim_end_matches(['/', '\\']).replace('/', r"\").eq_ignore_ascii_case(&folder);
     if std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(same) {
         return None;
     }
     Some(format!("{} isn't in this terminal's PATH, so agents may not find `heavy`. To add it, run this in PowerShell, then open \
         a new terminal and restart your agents:\n$k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true); \
         $k.SetValue('Path', $k.GetValue('Path', '', 'DoNotExpandEnvironmentNames').TrimEnd(';') + ';{}', 'ExpandString'); \
-        [Environment]::SetEnvironmentVariable('HEAVY_PATH', [NullString]::Value, 'User')", folder.display(), folder.to_string_lossy().replace('\'', "''")))
+        [Environment]::SetEnvironmentVariable('HEAVY_PATH', [NullString]::Value, 'User')", folder, folder.replace('\'', "''")))
 }
 
 /// Without a choice, a first install covers every agent found. Later ones only refresh those that are on, so an update
