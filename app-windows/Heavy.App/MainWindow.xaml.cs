@@ -95,7 +95,7 @@ public sealed partial class MainWindow : Window
         var wanted = Wanted;
         if (!screens.TryGetValue(wanted, out var screen)) screens[wanted] = screen = Make(wanted);
         Heading.Visibility = Ui.When(wanted is not ("setup" or "problem"));
-        if (Host.Content != screen) Host.Content = screen;
+        if (!ReferenceEquals(Host.Content, screen)) Host.Content = screen;
         (screen as IScreen)?.Show();
 
         var on = monitor.Snapshot.Enabled;
