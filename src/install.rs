@@ -24,15 +24,16 @@ const CODEX_SANDBOX: &str = "  ask the user to let `heavy` run outside it: on ev
 ";
 /// Rules added before the markers existed run from this heading to the next one.
 const OLD_START: &str = "# Heavy is the resource manager on this Mac\n";
-const CLAUDE_MATCHER: &str = "Bash|mcp__Claude_Code_iOS_Simulator__control";
+const CLAUDE_MATCHER: &str = if cfg!(windows) { "Bash|PowerShell" } else { "Bash|mcp__Claude_Code_iOS_Simulator__control" };
 const OPENCODE_PLUGIN: &str = include_str!("opencode.js");
 
 fn home() -> Res<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| "can't find your home folder".into())
+    let home = sys::home();
+    if home.as_os_str().is_empty() { Err("can't find your home folder".into()) } else { Ok(home) }
 }
 
 fn program(home: &Path) -> PathBuf {
-    home.join(".local/bin/heavy")
+    if cfg!(windows) { home.join(r".local\bin\heavy.exe") } else { home.join(".local/bin/heavy") }
 }
 
 /// How an agent is told to ask Heavy before it runs a command.
@@ -43,13 +44,39 @@ enum Check {
     File { file: &'static str, text: String },
 }
 
+/// The command an agent runs on Windows. Codex, Cursor and Gemini CLI may use either cmd or PowerShell, and this works in
+/// both, also when the user's name has a space in it.
+fn windows_command(agent: Agent, program: &str) -> String {
+    let key = agent.key();
+    match agent {
+        Agent::Claude => program.to_string(), // starts it without a shell
+        // It refuses every command when a check fails, so a missing program has to be all right.
+        Agent::Copilot => format!("$heavy = '{}'; if (Test-Path -LiteralPath $heavy) {{ & $heavy hook --agent {key} }}; exit 0", program.replace('\'', "''")),
+        // Always cmd, but quotes may reach it damaged. The other path starts from the folder of its hooks.json, where it runs
+        // checks.
+        Agent::Antigravity => {
+            let plain = program.chars().all(|c| c.is_alphanumeric() || r"\:._-".contains(c));
+            format!("{} hook --agent {key} || echo {{}}", if plain { program } else { r"..\..\.local\bin\heavy.exe" })
+        }
+        _ => format!(r#"cmd /c "{program}" hook --agent {key}"#),
+    }
+}
+
 fn check_for(agent: Agent) -> Check {
     let option = if agent == Agent::Claude { String::new() } else { format!(" --agent {}", agent.key()) };
     // Without the command, everything is allowed.
     let otherwise = if agent == Agent::Antigravity { r#"echo '{"decision":"allow"}'"# } else { "true" };
-    let command = format!(r#"[ -x "$HOME/.local/bin/heavy" ] && "$HOME/.local/bin/heavy" hook{option} || {otherwise}"#);
+    let command = if cfg!(windows) {
+        windows_command(agent, &program(&sys::home()).to_string_lossy().replace('/', r"\"))
+    } else {
+        format!(r#"[ -x "$HOME/.local/bin/heavy" ] && "$HOME/.local/bin/heavy" hook{option} || {otherwise}"#)
+    };
     let grouped = |matcher: &str, timeout: i32| {
-        json!({"matcher": matcher, "hooks": [{"type": "command", "command": command, "timeout": timeout}]})
+        let mut hook = json!({"type": "command", "command": command, "timeout": timeout});
+        if cfg!(windows) && agent == Agent::Claude {
+            hook["args"] = json!(["hook"]);
+        }
+        json!({"matcher": matcher, "hooks": [hook]})
     };
     match agent {
         Agent::Claude => Check::Entry { file: "settings.json", root: "hooks", event: "PreToolUse", entry: grouped(CLAUDE_MATCHER, 10) },
@@ -61,8 +88,10 @@ fn check_for(agent: Agent) -> Check {
         Agent::Cursor => Check::Entry { file: "hooks.json", root: "hooks", event: "preToolUse",
             entry: json!({"command": command, "matcher": "Shell", "timeout": 10}) },
         Agent::Copilot => Check::File { file: "hooks/heavy.json", text: format!("{:#}\n", json!({
-            "version": 1, "hooks": {"preToolUse": [{"type": "command", "bash": command, "timeoutSec": 10}]}})) },
-        Agent::OpenCode => Check::File { file: "plugins/heavy.js", text: OPENCODE_PLUGIN.into() },
+            "version": 1, "hooks": {"preToolUse": [{"type": "command", (if cfg!(windows) { "powershell" } else { "bash" }): command, "timeoutSec": 10}]}})) },
+        Agent::OpenCode => Check::File { file: "plugins/heavy.js", text: if cfg!(windows) {
+            OPENCODE_PLUGIN.replace("/.local/bin/heavy`", "/.local/bin/heavy.exe`").replace("timeout: 10000,", "timeout: 10000,\n          windowsHide: true,")
+        } else { OPENCODE_PLUGIN.into() } },
     }
 }
 
@@ -72,6 +101,26 @@ fn read(path: &Path) -> Res<Option<String>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("can't read {}: {e}", path.display()).into()),
     }
+}
+
+/// What may start a file that Windows programs made. It isn't part of the text.
+const BOM: char = '\u{feff}';
+
+fn line_end(text: &str) -> &'static str {
+    if text.contains("\r\n") { "\r\n" } else { "\n" }
+}
+
+/// Put a new file in place of an old one. Windows refuses for a moment while another program reads the old one.
+fn replace(new: &Path, old: &Path) -> std::io::Result<()> {
+    let mut result = std::fs::rename(new, old);
+    for _ in 0..if cfg!(windows) { 10 } else { 0 } {
+        if result.is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        result = std::fs::rename(new, old);
+    }
+    result.inspect_err(|_| { let _ = std::fs::remove_file(new); })
 }
 
 /// Swap in new contents in one step, keeping a copy of the old ones, the file's permissions, and any link to it.
@@ -93,8 +142,7 @@ fn write(cfg: &Config, path: &Path, old: Option<&str>, new: &str) -> Res<()> {
     if let Ok(meta) = std::fs::metadata(&real) {
         std::fs::set_permissions(&temp, meta.permissions())?;
     }
-    std::fs::rename(&temp, &real)?;
-    Ok(())
+    Ok(replace(&temp, &real)?)
 }
 
 /// The text without Heavy's section, and where that section was.
@@ -108,7 +156,7 @@ fn without_rules(text: &str) -> Res<(String, Option<usize>)> {
     } else {
         return Ok((text.to_string(), None));
     };
-    let to = to + text[to..].len() - text[to..].trim_start_matches('\n').len();
+    let to = to + text[to..].len() - text[to..].trim_start_matches(['\r', '\n']).len();
     Ok((format!("{}{}", &text[..from], &text[to..]), Some(from)))
 }
 
@@ -124,7 +172,16 @@ const ANDROID_ONLY: &str = "\
     app must still be on screen when you return. Build first, then get one, and not from inside a `heavy run` job.
   - `heavy sim list` shows every open emulator. Leave the user's own ones alone.";
 
-fn rules_for(mac: bool) -> String {
+/// Where Windows needs other words than Linux. Agents there use PowerShell, and some also have Git's bash.
+const ON_WINDOWS: &[(&str, &str)] = &[
+    ("Xcode and Gradle builds", "Visual Studio and Gradle builds"),
+    ("holding my Xcode build", "holding my Gradle build"),
+    ("put `ANDROID_SERIAL=<serial>` before", "in PowerShell put `$env:ANDROID_SERIAL='<serial>';` before"),
+    ("- `--mem` is your honest guess", "- Several commands as one job: `heavy run --mem 8G -- powershell -NoProfile -Command \"npm ci; npm run build\"`.\n\
+      - `--mem` is your honest guess"),
+];
+
+fn rules_for(mac: bool, windows: bool) -> String {
     if mac {
         return RULES.trim().to_string();
     }
@@ -140,17 +197,22 @@ fn rules_for(mac: bool) -> String {
             out.push(line);
         }
     }
-    out.join("\n").replace("this Mac", "this computer").replace("This Mac", "This computer")
+    let text = out.join("\n").replace("this Mac", "this computer").replace("This Mac", "This computer");
+    ON_WINDOWS.iter().filter(|_| windows).fold(text, |t, (from, to)| t.replace(from, to))
 }
 
 /// The rules in words that fit the agent. None: an agent we know nothing about.
 fn rules_text(agent: Option<Agent>, total_mb: f64) -> String {
-    let mut text = rules_for(cfg!(target_os = "macos")).replace("{GB}", &format!("{:.0}", total_mb / 1024.0));
+    let mut text = rules_for(cfg!(target_os = "macos"), cfg!(windows)).replace("{GB}", &format!("{:.0}", total_mb / 1024.0));
     match agent.map_or(Background::Unknown, Agent::background) {
         Background::Setting(name) => text = text.replace("run_in_background", name),
         Background::Unknown => {
-            if let (Some(from), Some(to)) = (text.find("- Submit: "), text.find("- `--mem` is")) {
+            let next = text.find("- Several commands").or_else(|| text.find("- `--mem` is"));
+            if let (Some(from), Some(to)) = (text.find("- Submit: "), next) {
                 text.replace_range(from..to, SUBMIT_ANYWHERE);
+            }
+            if cfg!(windows) {
+                text = text.replace(" (`nohup` and `&` don't\n  always survive that)", "");
             }
             text = text.replace("which wakes you when it starts", "which ends when it starts")
                 .replace("First run `heavy resume <id>` in the background", "First run `heavy resume <id> --background`");
@@ -158,6 +220,9 @@ fn rules_text(agent: Option<Agent>, total_mb: f64) -> String {
     }
     if agent == Some(Agent::Codex) {
         text = text.replace("  ask the user to let `heavy` run outside it.\n", CODEX_SANDBOX);
+        if cfg!(windows) {
+            text = text.replace("Operation not permitted", "Access is denied");
+        }
     }
     if matches!(agent, Some(Agent::Gemini | Agent::Antigravity)) {
         text = text.replace("  ask the user to let `heavy` run outside it.\n", "  ask the user to let `heavy` run outside it. In \
@@ -180,13 +245,18 @@ pub fn general_rules(cfg: &Config) -> Res<String> {
 fn with_rules(text: &str, rules: &str) -> Res<String> {
     let (rest, at) = without_rules(text)?;
     let (before, after) = rest.split_at(at.unwrap_or(rest.len()));
-    let gap = if before.is_empty() || before.ends_with("\n\n") { "" } else if before.ends_with('\n') { "\n" } else { "\n\n" };
+    let end = line_end(text);
+    let nothing = before.trim_start_matches(BOM).is_empty();
+    let gap = if nothing || before.ends_with(&end.repeat(2)) { "" } else if before.ends_with('\n') { "\n" } else { "\n\n" };
     let next = if after.is_empty() { "" } else { "\n" };
-    Ok(format!("{before}{gap}{START}\n{rules}\n{END}\n{next}{after}"))
+    let ours = format!("{gap}{START}\n{rules}\n{END}\n{next}").replace('\n', end);
+    Ok(format!("{before}{ours}{after}"))
 }
 
 fn is_ours(hook: &Value) -> bool {
-    hook["command"].as_str().is_some_and(|c| c.contains("/.local/bin/heavy\" hook") || c.contains("/heavy/hook.py"))
+    let on_windows = |c: &str| c.replace('\\', "/").split_once("/.local/bin/heavy.exe")
+        .is_some_and(|(_, rest)| rest.starts_with(" hook") || rest.starts_with("\" hook") || (rest.is_empty() && hook["args"][0] == "hook"));
+    hook["command"].as_str().is_some_and(|c| c.contains("/.local/bin/heavy\" hook") || c.contains("/heavy/hook.py") || on_windows(c))
 }
 
 /// Take Heavy's check out of the settings, tidying up only what that leaves empty.
@@ -232,15 +302,18 @@ fn add_check(settings: &mut Value, root: &str, event: &str, entry: Value, file: 
 }
 
 fn parse(path: &Path, text: Option<&str>) -> Res<Value> {
-    match text.filter(|t| !t.trim().is_empty()) {
+    match text.map(|t| t.trim_start_matches(BOM)).filter(|t| !t.trim().is_empty()) {
         None => Ok(json!({})),
         Some(t) => serde_json::from_str(t)
             .map_err(|e| format!("{} isn't valid JSON ({e}), so nothing was changed", path.display()).into()),
     }
 }
 
-fn pretty(v: &Value) -> Res<String> {
-    Ok(serde_json::to_string_pretty(v)? + "\n")
+/// The settings as text, with the same line endings and start as the old file.
+fn pretty(v: &Value, old: Option<&str>) -> Res<String> {
+    let old = old.unwrap_or("");
+    let start = if old.starts_with(BOM) { "\u{feff}" } else { "" };
+    Ok(format!("{start}{}\n", serde_json::to_string_pretty(v)?).replace('\n', line_end(old)))
 }
 
 /// A file to write, or to delete when there is nothing left to say.
@@ -276,7 +349,7 @@ fn plan(agent: Agent, folder: &Path, total_mb: f64) -> Res<Vec<Change>> {
     for (i, file) in files.iter().enumerate() {
         let path = tidy(&folder.join(file));
         let old = read(&path)?;
-        if i + 1 == files.len() || old.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+        if i + 1 == files.len() || old.as_deref().is_some_and(|t| !t.trim_start_matches(BOM).trim().is_empty()) {
             let new = with_rules(old.as_deref().unwrap_or(""), &rules_text(Some(agent), total_mb))?;
             if old.as_deref() != Some(&new) {
                 changes.push(Change { path, old, new: Some(new) });
@@ -301,7 +374,8 @@ fn plan(agent: Agent, folder: &Path, total_mb: f64) -> Res<Vec<Change>> {
                     value.as_object_mut().map(|v| v.insert("version".into(), json!(1)));
                 }
                 add_check(&mut value, root, event, entry, file)?;
-                changes.push(Change { path, old, new: Some(pretty(&value)?) });
+                let new = Some(pretty(&value, old.as_deref())?);
+                changes.push(Change { path, old, new });
             }
         }
     }
@@ -320,7 +394,7 @@ fn plan_removal(agent: Agent, home: &Path, keep: &[Agent]) -> Res<Vec<Change>> {
         let old = read(&path)?;
         let (rest, had) = without_rules(old.as_deref().unwrap_or(""))?;
         if had.is_some() {
-            changes.push(Change { path, old, new: Some(rest).filter(|r| !r.trim().is_empty()) });
+            changes.push(Change { path, old, new: Some(rest).filter(|r| !r.trim_start_matches(BOM).trim().is_empty()) });
         }
     }
     match check_for(agent) {
@@ -332,11 +406,11 @@ fn plan_removal(agent: Agent, home: &Path, keep: &[Agent]) -> Res<Vec<Change>> {
         }
         Check::Entry { file, root, event, .. } => {
             let path = folder.join(file);
-            let old = read(&path)?.filter(|t| t.contains("/heavy"));
+            let old = read(&path)?.filter(|t| t.contains("/heavy") || t.contains(r"\heavy.exe"));
             let mut value = parse(&path, old.as_deref())?;
             if remove_check(&mut value, root, event) {
                 let only_ours = file == "hooks.json" && value.as_object().is_some_and(|v| v.keys().all(|k| k == "version"));
-                let new = if only_ours { None } else { Some(pretty(&value)?) };
+                let new = if only_ours { None } else { Some(pretty(&value, old.as_deref())?) };
                 changes.push(Change { path, old, new });
             }
         }
@@ -355,10 +429,20 @@ fn tidy(path: &Path) -> PathBuf {
 
 /// Find a command where agents usually put themselves; the app doesn't get the terminal's PATH.
 fn find_program(home: &Path, name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let in_path = std::env::split_paths(&path);
+    if cfg!(windows) {
+        let var = |name: &str, usual: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map_or_else(|| home.join(usual), PathBuf::from);
+        let (roaming, local) = (var("APPDATA", r"AppData\Roaming"), var("LOCALAPPDATA", r"AppData\Local"));
+        let usual = [roaming.join("npm"), local.join("pnpm"), local.join(r"Microsoft\WinGet\Links"), local.join(r"agy\bin"),
+                     local.join("Programs").join(name), var("ProgramFiles", "").join(r"WinGet\Links"), var("SCOOP", "scoop").join("shims")];
+        let own = [r".opencode\bin", r".local\bin", r".bun\bin"].map(|d| home.join(d));
+        // Of npm's three files for a command, the one without an ending is for Git's bash.
+        return in_path.chain(usual).chain(own).flat_map(|d| ["exe", "cmd", "bat", "ps1"].map(|e| d.join(format!("{name}.{e}")))).find(|p| p.is_file());
+    }
     let usual = ["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from);
     let own = [".opencode/bin", ".local/bin", ".bun/bin", ".npm-global/bin"].map(|d| home.join(d));
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path).chain(usual).chain(own).map(|d| d.join(name)).find(|p| p.is_file())
+    in_path.chain(usual).chain(own).map(|d| d.join(name)).find(|p| p.is_file())
 }
 
 fn is_found(agent: Agent, home: &Path) -> bool {
@@ -490,6 +574,72 @@ fn opencode_problem(home: &Path) -> Option<&'static str> {
     (major < 2).then_some("Heavy needs OpenCode 2 or later")
 }
 
+/// Windows can't replace or delete a program that is running, but it can rename one. Returns its new name.
+fn set_aside(program: &Path, folder: &Path) -> std::io::Result<PathBuf> {
+    let aside = folder.join(format!("heavy.old-{}.exe", (crate::store::now() * 1000.0) as u64));
+    std::fs::rename(program, &aside).map(|()| aside)
+}
+
+/// Delete what was set aside earlier, unless it still runs.
+fn delete_old(folder: &Path) {
+    for file in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let name = file.file_name().to_string_lossy().into_owned();
+        if name.starts_with("heavy.old-") && name.ends_with(".exe") {
+            let _ = std::fs::remove_file(file.path());
+        }
+    }
+}
+
+/// Put the command in place. Running jobs keep the old copy.
+fn place(contents: &[u8], target: &Path) -> Res<()> {
+    let folder = target.parent().ok_or("no folder for the command")?;
+    std::fs::create_dir_all(folder)?;
+    let temp = folder.join(".heavy.new");
+    std::fs::write(&temp, contents)?;
+    #[cfg(unix)]
+    std::fs::set_permissions(&temp, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+    if cfg!(windows) && target.exists() {
+        let aside = set_aside(target, folder)?;
+        if let Err(e) = replace(&temp, target) {
+            let _ = std::fs::rename(&aside, target);
+            return Err(e.into());
+        }
+    } else {
+        replace(&temp, target)?;
+    }
+    Ok(())
+}
+
+/// Delete the command, which on Windows may be the one running now.
+fn remove_program(program: &Path) -> Res<()> {
+    let folder = program.parent().unwrap_or(Path::new(""));
+    if let Err(e) = std::fs::remove_file(program) {
+        if !cfg!(windows) {
+            return Err(e.into());
+        }
+        // Windows clears its folder for temporary files by itself, but that may be on another drive.
+        set_aside(program, &std::env::temp_dir()).or_else(|_| set_aside(program, folder))?;
+    }
+    if cfg!(windows) {
+        delete_old(folder);
+    }
+    Ok(())
+}
+
+/// How to add the command's folder to the user's PATH, if it isn't there. Keeps %NAMES% in it as they are, and tells
+/// Windows, so that new terminals see it.
+fn path_advice(program: &Path) -> Option<String> {
+    let folder = program.parent()?;
+    let same = |d: PathBuf| d.to_string_lossy().trim_end_matches(['/', '\\']).replace('/', r"\").eq_ignore_ascii_case(&folder.to_string_lossy());
+    if std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(same) {
+        return None;
+    }
+    Some(format!("{} isn't in this terminal's PATH, so agents may not find `heavy`. To add it, run this in PowerShell, then open \
+        a new terminal and restart your agents:\n$k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true); \
+        $k.SetValue('Path', $k.GetValue('Path', '', 'DoNotExpandEnvironmentNames').TrimEnd(';') + ';{}', 'ExpandString'); \
+        [Environment]::SetEnvironmentVariable('HEAVY_PATH', [NullString]::Value, 'User')", folder.display(), folder.to_string_lossy().replace('\'', "''")))
+}
+
 /// Without a choice, a first install covers every agent found. Later ones only refresh those that are on, so an update
 /// never adds Heavy to an agent the user wasn't asked about.
 pub fn install(cfg: &Config, choice: Option<Vec<Agent>>) -> Res<i32> {
@@ -522,22 +672,22 @@ pub fn install(cfg: &Config, choice: Option<Vec<Agent>>) -> Res<i32> {
 
     let me = std::env::current_exe()?.canonicalize()?;
     if target.canonicalize().ok().as_ref() != Some(&me) {
-        let folder = target.parent().ok_or("no folder for the command")?;
-        std::fs::create_dir_all(folder)?;
-        let temp = folder.join(".heavy.new");
         // Only the contents: copied whole, a download's quarantine mark would come along.
-        std::fs::write(&temp, std::fs::read(&me)?)?;
-        std::fs::set_permissions(&temp, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
-        std::fs::rename(&temp, &target)?; // running jobs keep the old copy
+        place(&std::fs::read(&me)?, &target)?;
+    }
+    if let Some(folder) = target.parent().filter(|_| cfg!(windows)) {
+        delete_old(folder);
     }
     apply(cfg, &changes)?;
     let left: Vec<Agent> = found.into_iter().filter(|a| !wanted.contains(a)).collect();
     if choice.is_some() {
         decline(cfg, &left)?;
     }
+    let advice = if cfg!(windows) { path_advice(&target) } else { None };
     let version = env!("CARGO_PKG_VERSION");
     if ready.is_empty() {
         say(&format!("Heavy {version} is installed, but no coding agent is set up here. See `heavy agents`."));
+        advice.iter().for_each(|a| say(a));
         return Ok(0);
     }
     say(&format!("Heavy {version} is installed for {}. New sessions will use it; restart open ones to give them the rules.", names(&ready)));
@@ -551,6 +701,7 @@ pub fn install(cfg: &Config, choice: Option<Vec<Agent>>) -> Res<i32> {
     if on.is_empty() {
         say("To choose which agents use Heavy: `heavy agents`");
     }
+    advice.iter().for_each(|a| say(a));
     Ok(0)
 }
 
@@ -576,11 +727,12 @@ pub fn uninstall(cfg: &Config, delete_data: bool) -> Res<i32> {
     }
     apply(cfg, &changes)?;
     let target = program(&home);
+    if target.exists() {
+        remove_program(&target)?;
+    }
     // The choice of agents goes too, or installing again would set up none.
-    for file in [&target, &cfg.home.join("agents-off")] {
-        if file.exists() {
-            std::fs::remove_file(file)?;
-        }
+    if cfg.home.join("agents-off").exists() {
+        std::fs::remove_file(cfg.home.join("agents-off"))?;
     }
     if delete_data {
         for name in ["queue.db", "queue.db-journal", "queue.db-wal", "queue.db-shm", "history.db", "history.db-journal",
@@ -606,6 +758,8 @@ pub fn uninstall(cfg: &Config, delete_data: bool) -> Res<i32> {
     if sims_open {
         say("simulators it opened are still open; shut down any you don't need");
     }
-    say("if you have Heavy.app, quit it and move it to the Trash");
+    if !cfg!(windows) {
+        say("if you have Heavy.app, quit it and move it to the Trash");
+    }
     Ok(0)
 }

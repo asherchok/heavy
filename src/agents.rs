@@ -122,7 +122,7 @@ pub fn session_id() -> String {
         return format!("pid-{pid}");
     }
     // An agent we don't know: skip the shells it starts for each command.
-    let shells = ["sh", "bash", "zsh", "dash", "fish", "nohup", "env", "timeout"];
+    let shells = ["sh", "bash", "zsh", "dash", "fish", "nohup", "env", "timeout", "cmd", "powershell", "pwsh"];
     let mut at = parent;
     for _ in 0..16 {
         match procs.get(&at) {
