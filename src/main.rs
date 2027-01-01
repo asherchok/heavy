@@ -338,7 +338,7 @@ fn run(cfg: &Config, r: Request) -> Res<i32> {
             "WHERE argv=? AND cwd=? AND state IN ('done','failed','lingering') AND ended>? ORDER BY id DESC LIMIT 2",
             params![text, cwd, now() - 3600.0],
         )?;
-        if recent.len() == 2 && recent.iter().all(|j| j.code.unwrap_or(0) > 128) && !r.retry_crash {
+        if recent.len() == 2 && recent.iter().all(|j| j.code.is_some_and(crashed)) && !r.retry_crash {
             say("refused: this job crashed twice in the last hour. Find out why or tell the user; \
                  use --retry-crash once something has changed.");
             t.log(cfg, &session, None, "refused", &label, "it crashed twice in the last hour")?;
@@ -620,6 +620,11 @@ fn bump(cfg: &Config, id: i64) -> Res<i32> {
         say(&format!("#{id} moved to the front"));
         Ok(0)
     })
+}
+
+/// Ended by the system: above 128 on Unix and in Git's bash, and 0xC....... on Windows, which is negative here.
+fn crashed(code: i32) -> bool {
+    code > 128 || (0xC000_0000..0xD000_0000).contains(&(code as u32))
 }
 
 fn code_text(j: &Job) -> String {

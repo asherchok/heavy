@@ -232,9 +232,11 @@ pub fn processes() -> io::Result<Procs> {
     let gap = last.as_ref().map_or(0.0, |l| l.at.elapsed().as_secs_f64());
     let soon = last.is_some() && gap < 0.5; // too soon to tell how busy something is
     let mut leaders = HashMap::new();
-    for p in &list {
-        for member in job_members(p.pid) {
-            leaders.insert(member, p.pid);
+    // The first process of a job may have ended while others of it still run, so look up our own jobs as well.
+    let ours = JOBS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for root in list.iter().map(|p| p.pid).chain(ours) {
+        for member in job_members(root) {
+            leaders.insert(member, root);
         }
     }
     let (mut all, mut seen) = (Procs::new(), HashMap::new());
@@ -317,6 +319,9 @@ fn open_job(root: i32, rights: u32) -> Option<Handle> {
     Handle::new(unsafe { OpenJobObjectW(rights, 0, job_name(root).as_ptr()) })
 }
 
+/// The jobs this Heavy started.
+static JOBS: Mutex<Vec<i32>> = Mutex::new(vec![]);
+
 fn job_members(root: i32) -> Vec<i32> {
     let Some(job) = open_job(root, JOB_QUERY) else { return vec![] };
     let mut buf = vec![0usize; 4096];
@@ -338,6 +343,7 @@ fn start(cmd: &mut Command, flags: u32) -> io::Result<Child> {
         let job = CreateJobObjectW(null(), job_name(child.id() as i32).as_ptr());
         if !job.is_null() {
             AssignProcessToJobObject(job, process);
+            JOBS.lock().unwrap_or_else(|e| e.into_inner()).push(child.id() as i32);
         } // stays open as long as Heavy runs: the name goes when the last one holding it does
         NtResumeProcess(process);
     }
