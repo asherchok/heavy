@@ -1,0 +1,15 @@
+<UserControl x:Class="HeavyApp.SetUpScreen"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:local="using:HeavyApp">
+    <ScrollViewer Style="{StaticResource Page}" AutomationProperties.Name="Set up Heavy">
+        <StackPanel Padding="24" Spacing="16" MaxWidth="508" VerticalAlignment="Center">
+            <Image Source="ms-appx:///Assets/Chunky.png" Width="140" AutomationProperties.AccessibilityView="Raw" />
+            <TextBlock Text="Set up Heavy" Style="{StaticResource SubtitleTextBlockStyle}" HorizontalAlignment="Center" AutomationProperties.HeadingLevel="Level1" />
+            <TextBlock x:Name="Ask" Style="{StaticResource Plain}" TextAlignment="Center" />
+            <Border x:Name="List" Style="{StaticResource Card}"><StackPanel x:Name="Agents" Spacing="8" /></Border>
+            <Button x:Name="SetUpButton" Content="Set up Heavy" Style="{StaticResource AccentButtonStyle}" HorizontalAlignment="Center" Click="SetUp" />
+            <ProgressRing x:Name="Working" Width="24" Height="24" IsActive="False" Visibility="Collapsed" />
+            <TextBlock Style="{StaticResource DimBody}" TextAlignment="Center"
+                Text="Heavy adds a section to each one’s instructions and a check on its commands. It keeps copies of the files it changes, and you can change your mind in Settings. It also puts the heavy command in .local\bin in your user folder." />
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

@@ -1,0 +1,27 @@
+<UserControl x:Class="HeavyApp.JobsScreen"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:local="using:HeavyApp">
+    <ScrollViewer Style="{StaticResource Page}" AutomationProperties.Name="Jobs">
+        <StackPanel Padding="24,4,24,24" Spacing="24" MaxWidth="1000">
+            <StackPanel Spacing="8">
+                <TextBlock Text="Running" Style="{StaticResource Heading}" />
+                <TextBlock x:Name="NoneRunning" Text="Heavy isn’t running anything." Style="{StaticResource DimBody}" />
+                <StackPanel x:Name="Running" Spacing="4" />
+            </StackPanel>
+            <StackPanel Spacing="8">
+                <TextBlock Text="Waiting" Style="{StaticResource Heading}" />
+                <TextBlock x:Name="NoneWaiting" Text="Nothing is waiting." Style="{StaticResource DimBody}" />
+                <StackPanel x:Name="Waiting" Spacing="4" />
+            </StackPanel>
+            <StackPanel Spacing="8">
+                <TextBlock Text="Android emulators" Style="{StaticResource Heading}" />
+                <TextBlock x:Name="NoneOpen" Text="No emulators are open." Style="{StaticResource DimBody}" />
+                <StackPanel x:Name="Emulators" Spacing="4" />
+            </StackPanel>
+            <StackPanel Spacing="8">
+                <TextBlock Text="Finished, cancelled and expired" Style="{StaticResource Heading}" />
+                <TextBlock x:Name="NoneFinished" Text="No jobs yet." Style="{StaticResource DimBody}" />
+                <StackPanel x:Name="Finished" Spacing="4" />
+            </StackPanel>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

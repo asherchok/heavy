@@ -34,3 +34,37 @@ jobs:
         run: dotnet test app-windows/Heavy.Tests -c Release
         env:
           HEAVY_TEST_COMMAND: ${{ github.workspace }}\pretend\heavy.exe
+      # TODO: once the real command builds on Windows, give package.ps1 that one instead of the pretend one.
+      - name: Package the app
+        run: app-windows/package.ps1 -Heavy pretend/heavy.exe -Out packed
+      - uses: actions/upload-artifact@v7
+        with: { name: 'windows-app-${{ matrix.arch }}', path: packed/, if-no-files-found: error }
+      - uses: actions/upload-artifact@v7
+        with: { name: 'pretend-${{ matrix.arch }}', path: pretend/heavy.exe, if-no-files-found: error }
+  look:
+    name: Try it on ${{ matrix.name }}
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Windows Server 2025, os: windows-latest, arch: x86_64 } # the same Windows as 11 24H2
+          - { name: Windows Server 2022, os: windows-2022, arch: x86_64 } # the closest GitHub has to Windows 10
+          - { name: Windows 11 on ARM, os: windows-11-arm, arch: arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { name: 'windows-app-${{ matrix.arch }}', path: packed }
+      - uses: actions/download-artifact@v8
+        with: { name: 'pretend-${{ matrix.arch }}', path: pretend }
+      - uses: actions/setup-dotnet@v5 # for the pretend command; the app brings its own
+        with: { dotnet-version: 10.0.x }
+      - name: Open every screen and press the buttons
+        run: |
+          Expand-Archive packed/*.zip unpacked
+          app-windows/try_app.ps1 -App unpacked/Heavy -Pretend pretend/heavy.exe -Out pictures
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with: { name: 'pictures-${{ matrix.os }}', path: pictures/ }

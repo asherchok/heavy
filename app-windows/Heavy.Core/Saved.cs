@@ -15,10 +15,11 @@ public enum QuitChoice
 /// <summary>The only things the app itself remembers. Everything else belongs to the heavy command.</summary>
 public sealed record Saved
 {
-    public bool CheckForUpdates { get; init; } = true;
-    public QuitChoice WhenQuitting { get; init; }
+    // `set`, because with `init` a value that the file leaves out would become false.
+    public bool CheckForUpdates { get; set; } = true;
+    public QuitChoice WhenQuitting { get; set; }
     /// <summary>The user has been told once that closing the window leaves the app beside the clock.</summary>
-    public bool ToldAboutTray { get; init; }
+    public bool ToldAboutTray { get; set; }
 
     public static string File => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "heavy-app", "settings.json");
