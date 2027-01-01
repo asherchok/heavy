@@ -20,6 +20,13 @@ heavy godot* --import
 heavy UnrealBuildTool*
 heavy UnrealEditor*
 heavy RunUAT*
+light msbuild -version
+light msbuild /version
+light msbuild -help
+light msbuild /?
+heavy msbuild
+heavy devenv */build
+heavy devenv */rebuild
 heavy pytest -n*
 heavy pytest --numprocesses*
 heavy python* pytest -n*
@@ -49,6 +56,20 @@ const TEMPLATE: &str = "\
 # light cargo build --release
 ";
 
+/// A program's name as Windows sees it: `C:\x\Gradlew.BAT` is `gradlew`.
+pub fn windows_name(path: &str) -> String {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_lowercase();
+    match drop_extension(&name) {
+        "unity" => "Unity".into(),
+        "py" => "python".into(),
+        n => n.into(),
+    }
+}
+
+fn drop_extension(name: &str) -> &str {
+    [".exe", ".cmd", ".bat", ".ps1", ".com"].iter().find_map(|e| name.strip_suffix(e)).unwrap_or(name)
+}
+
 /// `*` matches any run of characters.
 fn glob(pattern: &str, text: &str) -> bool {
     let mut parts = pattern.split('*');
@@ -75,7 +96,11 @@ fn find(rules: &str, prog: &str, args: &[String]) -> Option<bool> {
             "light" => false,
             _ => return None,
         };
-        (glob(words.next()?, &prog) && words.all(|w| args.iter().any(|a| glob(w, a)))).then_some(heavy)
+        let mut name = words.next()?;
+        if cfg!(windows) {
+            name = drop_extension(name); // as it is from the command
+        }
+        (glob(name, &prog) && words.all(|w| args.iter().any(|a| glob(w, a)))).then_some(heavy)
     })
 }
 
@@ -90,7 +115,7 @@ pub fn built_in(prog: &str, args: &[String]) -> bool {
 
 /// Programs that stay open until someone closes them, so they must not keep the slot.
 pub fn stays_open(argv: &[String]) -> bool {
-    let prog = argv[0].rsplit('/').next().unwrap_or("");
+    let prog = if cfg!(windows) { windows_name(&argv[0]) } else { argv[0].rsplit('/').next().unwrap_or("").to_string() };
     prog == "emulator" || prog.starts_with("qemu-system-") || (prog == "ollama" && argv.get(1).is_some_and(|a| a == "serve"))
 }
 
