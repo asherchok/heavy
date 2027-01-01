@@ -1,5 +1,5 @@
-//! Jobs that run, wait or have ended, and the buttons for the user's own decisions about them.
-use crate::data::Job;
+//! Jobs that run, wait or have ended, the open Android emulators, and the buttons for the user's own decisions about them.
+use crate::data::{Job, Simulator};
 use crate::monitor::Monitor;
 use crate::style::{label, memory_text, time_text};
 use adw::prelude::*;
@@ -7,7 +7,7 @@ use gtk::{glib, pango};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-/// All that a row shows. A row changes only when this does.
+/// All that a job's row shows. A row changes only when this does.
 #[derive(Clone, Debug, PartialEq)]
 struct Shown { job: Job, session: Option<String>, can_move_up: bool }
 
@@ -40,18 +40,25 @@ fn can_move_up(job: &Job, next: Option<i64>) -> bool { job.state == "queued" && 
 pub fn view(monitor: &Rc<Monitor>) -> gtk::Widget {
     let page = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(12)
         .margin_top(18).margin_bottom(24).margin_start(12).margin_end(12).build();
-    let sections = Rc::new([
-        Section::new(&page, "Running", "Heavy isn’t running anything."),
-        Section::new(&page, "Waiting", "Nothing is waiting."),
-        Section::new(&page, "Finished, cancelled and expired", "No jobs yet."),
-    ]);
+    // In the order they appear on the page.
+    let running = Section::<Row>::new(&page, "Running", "Heavy isn’t running anything.");
+    let waiting = Section::<Row>::new(&page, "Waiting", "Nothing is waiting.");
+    let emulators = Rc::new(Section::<SimulatorRow>::new(&page, "Android emulators", "No emulators are open."));
+    let finished = Section::<Row>::new(&page, "Finished, cancelled and expired", "No jobs yet.");
+    let sections = Rc::new([running, waiting, finished]);
     let scroll = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never)
         .child(&adw::Clamp::builder().maximum_size(900).child(&page).build()).build();
     let bin = adw::BreakpointBin::builder().width_request(300).height_request(200).child(&scroll).build();
     let narrow = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
         adw::BreakpointConditionLengthType::MaxWidth, 600.0, adw::LengthUnit::Sp));
-    narrow.connect_apply(glib::clone!(#[strong] sections, move |_| sections.iter().for_each(|s| s.set_narrow(true))));
-    narrow.connect_unapply(glib::clone!(#[strong] sections, move |_| sections.iter().for_each(|s| s.set_narrow(false))));
+    narrow.connect_apply(glib::clone!(#[strong] sections, #[strong] emulators, move |_| {
+        sections.iter().for_each(|s| s.set_narrow(true));
+        emulators.set_narrow(true);
+    }));
+    narrow.connect_unapply(glib::clone!(#[strong] sections, #[strong] emulators, move |_| {
+        sections.iter().for_each(|s| s.set_narrow(false));
+        emulators.set_narrow(false);
+    }));
     bin.add_breakpoint(narrow);
 
     let m = Rc::downgrade(monitor);
@@ -66,13 +73,24 @@ pub fn view(monitor: &Rc<Monitor>) -> gtk::Widget {
                 job: job.clone(),
             }).collect());
         }
+        emulators.show(&m, s.snapshot.simulators.clone());
     });
     bin.upcast()
 }
 
-struct Section { list: gtk::ListBox, rows: RefCell<Vec<Rc<Row>>>, narrow: Cell<bool> }
+/// A row that a section keeps for as long as its job or emulator is there.
+trait Line {
+    type Shown;
+    fn new(monitor: &Rc<Monitor>, shown: &Self::Shown) -> Rc<Self>;
+    fn is_for(&self, shown: &Self::Shown) -> bool;
+    fn widget(&self) -> &gtk::ListBoxRow;
+    fn show(&self, shown: Self::Shown);
+    fn set_narrow(&self, narrow: bool);
+}
 
-impl Section {
+struct Section<L> { list: gtk::ListBox, rows: RefCell<Vec<Rc<L>>>, narrow: Cell<bool> }
+
+impl<L: Line> Section<L> {
     fn new(page: &gtk::Box, title: &str, empty: &str) -> Self {
         let heading = label(title, &["heading"]);
         heading.set_margin_top(6);
@@ -94,33 +112,74 @@ impl Section {
         self.rows.borrow().iter().for_each(|r| r.set_narrow(narrow));
     }
 
-    /// Keeps the rows of jobs that are still here, so that focus and scrolling survive.
-    fn show(&self, monitor: &Rc<Monitor>, jobs: Vec<Shown>) {
+    /// Keeps the rows of what is still here, so that focus and scrolling survive.
+    fn show(&self, monitor: &Rc<Monitor>, items: Vec<L::Shown>) {
         let mut rows = self.rows.borrow_mut();
         rows.retain(|r| {
-            let keep = jobs.iter().any(|j| j.job.id == r.id);
-            if !keep { self.list.remove(&r.row) }
+            let keep = items.iter().any(|shown| r.is_for(shown));
+            if !keep { self.list.remove(r.widget()) }
             keep
         });
-        for (i, shown) in jobs.into_iter().enumerate() {
-            match rows.iter().position(|r| r.id == shown.job.id) {
+        for (i, shown) in items.into_iter().enumerate() {
+            match rows.iter().position(|r| r.is_for(&shown)) {
                 Some(at) if at == i => {}
                 Some(at) => {
                     let row = rows.remove(at);
-                    self.list.remove(&row.row);
-                    self.list.insert(&row.row, i as i32);
+                    self.list.remove(row.widget());
+                    self.list.insert(row.widget(), i as i32);
                     rows.insert(i, row);
                 }
                 None => {
-                    let row = Row::new(monitor, &shown);
+                    let row = L::new(monitor, &shown);
                     row.set_narrow(self.narrow.get());
-                    self.list.insert(&row.row, i as i32);
+                    self.list.insert(row.widget(), i as i32);
                     rows.insert(i, row);
                 }
             }
             rows[i].show(shown);
         }
     }
+}
+
+/// What every row is made of: an icon, and two columns that go under each other in a narrow window.
+struct Frame { row: gtk::ListBoxRow, body: gtk::Box, columns: gtk::Box, icon: gtk::Image }
+
+impl Frame {
+    fn new(texts: &[&gtk::Label], end: &gtk::Box) -> Self {
+        let left = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(2).hexpand(true).build();
+        for l in texts { left.append(*l) }
+        let columns = gtk::Box::builder().spacing(12).hexpand(true).build();
+        columns.append(&left);
+        columns.append(end);
+        let icon = gtk::Image::builder().css_classes(["dim-label"]).valign(gtk::Align::Start).margin_top(2)
+            .accessible_role(gtk::AccessibleRole::Presentation).build();
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        line.append(&icon);
+        line.append(&columns);
+        let body = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(8)
+            .margin_top(10).margin_bottom(10).margin_start(12).margin_end(12).build();
+        body.append(&line);
+        let row = gtk::ListBoxRow::builder().activatable(false).child(&body).build();
+        Frame { row, body, columns, icon }
+    }
+}
+
+fn small() -> gtk::Label { label("", &["caption", "dim-label"]) }
+
+/// Small text below the name, on two lines at most.
+fn small_wrapping() -> gtk::Label {
+    let l = small();
+    l.set_ellipsize(pango::EllipsizeMode::End);
+    l.set_wrap(true);
+    l.set_wrap_mode(pango::WrapMode::WordChar);
+    l.set_lines(2);
+    l
+}
+
+/// Text that may be cut short, so the tooltip has all of it.
+fn set_text(l: &gtk::Label, text: &str) {
+    l.set_label(text);
+    l.set_tooltip_text(Some(text).filter(|t| !t.is_empty()));
 }
 
 struct Row {
@@ -142,27 +201,16 @@ struct Row {
     spinner: gtk::Spinner,
 }
 
-impl Row {
+impl Line for Row {
+    type Shown = Shown;
+
     fn new(monitor: &Rc<Monitor>, shown: &Shown) -> Rc<Self> {
-        let small = || label("", &["caption", "dim-label"]);
-        let (name, place, note) = (label("", &[]), small(), small());
-        for l in [&name, &place, &note] { l.set_ellipsize(pango::EllipsizeMode::End) }
-        note.set_wrap(true);
-        note.set_wrap_mode(pango::WrapMode::WordChar);
-        note.set_lines(2);
-        let left = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(2).hexpand(true).build();
-        for l in [&name, &place, &note] { left.append(l) }
+        let (name, place, note) = (label("", &[]), small(), small_wrapping());
+        for l in [&name, &place] { l.set_ellipsize(pango::EllipsizeMode::End) }
         let right = [label("", &[]), small(), small()];
         let end = gtk::Box::new(gtk::Orientation::Vertical, 2);
         for l in &right { end.append(l) }
-        let columns = gtk::Box::builder().spacing(12).hexpand(true).build();
-        columns.append(&left);
-        columns.append(&end);
-        let icon = gtk::Image::builder().css_classes(["dim-label"]).valign(gtk::Align::Start).margin_top(2)
-            .accessible_role(gtk::AccessibleRole::Presentation).build();
-        let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-        line.append(&icon);
-        line.append(&columns);
+        let Frame { row, body, columns, icon } = Frame::new(&[&name, &place, &note], &end);
 
         let button = |text: &str| gtk::Button::builder().label(text).can_shrink(true).valign(gtk::Align::Center).build();
         let (approve, move_up, cancel) = (button("Run anyway…"), button("Move to front"), button(""));
@@ -174,11 +222,7 @@ impl Row {
         for w in [approve.upcast_ref::<gtk::Widget>(), approved.upcast_ref(), move_up.upcast_ref(), cancel.upcast_ref(), spinner.upcast_ref()] {
             buttons.append(w);
         }
-        let all = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(8)
-            .margin_top(10).margin_bottom(10).margin_start(12).margin_end(12).build();
-        all.append(&line);
-        all.append(&buttons);
-        let row = gtk::ListBoxRow::builder().activatable(false).child(&all).build();
+        body.append(&buttons);
 
         let me = Rc::new(Row {
             id: shown.job.id, shown: RefCell::new(None), narrow: Cell::new(false), row, columns, right, icon, name, place, note,
@@ -197,7 +241,8 @@ impl Row {
         me
     }
 
-    fn job(&self) -> Option<Job> { self.shown.borrow().as_ref().map(|s| s.job.clone()) }
+    fn is_for(&self, shown: &Shown) -> bool { self.id == shown.job.id }
+    fn widget(&self) -> &gtk::ListBoxRow { &self.row }
 
     fn show(&self, shown: Shown) {
         if self.shown.borrow().as_ref() == Some(&shown) { return }
@@ -212,10 +257,7 @@ impl Row {
             &[&name, &text, &place, &job.note, &memory, &time].into_iter().filter(|s| !s.is_empty()).map(|s| s.as_str())
                 .collect::<Vec<_>>().join(", "))]);
         self.icon.set_icon_name(Some(icon));
-        for (l, t) in [(&self.name, &name), (&self.place, &place), (&self.note, &job.note)] {
-            l.set_label(t);
-            l.set_tooltip_text(Some(t).filter(|t| !t.is_empty()).map(|t| t.as_str()));
-        }
+        for (l, t) in [(&self.name, &name), (&self.place, &place), (&self.note, &job.note)] { set_text(l, t) }
         self.note.set_visible(!job.note.is_empty());
         for (l, t) in self.right.iter().zip([&text, &memory, &time]) { l.set_label(t) }
 
@@ -242,6 +284,10 @@ impl Row {
             l.set_justify(if narrow { gtk::Justification::Left } else { gtk::Justification::Right });
         }
     }
+}
+
+impl Row {
+    fn job(&self) -> Option<Job> { self.shown.borrow().as_ref().map(|s| s.job.clone()) }
 
     fn stack_buttons(&self) {
         let stacked = self.narrow.get() && self.shown.borrow().as_ref().is_some_and(|s| s.can_move_up);
@@ -271,6 +317,64 @@ impl Row {
             if approve { monitor.approve(&job).await } else { monitor.cancel(&job).await };
             me.set_working(false);
         });
+    }
+}
+
+struct SimulatorRow {
+    udid: String,
+    shown: RefCell<Option<Simulator>>,
+    row: gtk::ListBoxRow,
+    columns: gtk::Box,
+    name: gtk::Label,
+    text: gtk::Label,
+    keep: gtk::Button,
+    memory: gtk::Label,
+}
+
+impl Line for SimulatorRow {
+    type Shown = Simulator;
+
+    fn new(monitor: &Rc<Monitor>, shown: &Simulator) -> Rc<Self> {
+        let (name, text, memory) = (label("", &[]), small_wrapping(), label("", &["numeric"]));
+        name.set_ellipsize(pango::EllipsizeMode::End);
+        let keep = gtk::Button::builder().label("Keep for me").can_shrink(true).valign(gtk::Align::Center)
+            .tooltip_text("Heavy won’t close this emulator or lend it to another session").build();
+        let end = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        end.append(&keep);
+        end.append(&memory);
+        let Frame { row, columns, icon, .. } = Frame::new(&[&name, &text], &end);
+        icon.set_icon_name(Some("phone-symbolic"));
+
+        let me = Rc::new(SimulatorRow { udid: shown.udid.clone(), shown: RefCell::new(None), row, columns, name, text, keep, memory });
+        me.keep.connect_clicked(glib::clone!(#[weak] me, #[strong] monitor, move |_| {
+            let monitor = monitor.clone();
+            glib::spawn_future_local(async move {
+                me.keep.set_sensitive(false);
+                monitor.keep(&me.udid).await;
+                me.keep.set_sensitive(true);
+            });
+        }));
+        me
+    }
+
+    fn is_for(&self, shown: &Simulator) -> bool { self.udid == shown.udid }
+    fn widget(&self) -> &gtk::ListBoxRow { &self.row }
+
+    fn show(&self, shown: Simulator) {
+        if self.shown.borrow().as_ref() == Some(&shown) { return }
+        let (name, memory) = (format!("{} ({})", shown.name, shown.os), memory_text(shown.mb));
+        self.row.update_property(&[gtk::accessible::Property::Label(&[name.as_str(), &shown.text, &memory].join(", "))]);
+        set_text(&self.name, &name);
+        set_text(&self.text, &shown.text);
+        self.memory.set_label(&memory);
+        self.keep.set_visible(shown.can_keep());
+        self.shown.replace(Some(shown));
+    }
+
+    /// In a narrow window the button and memory go under the text.
+    fn set_narrow(&self, narrow: bool) {
+        self.columns.set_orientation(if narrow { gtk::Orientation::Vertical } else { gtk::Orientation::Horizontal });
+        self.columns.set_spacing(if narrow { 6 } else { 12 });
     }
 }
 

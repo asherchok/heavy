@@ -3,6 +3,7 @@
 use gtk::glib;
 use heavy_app::{data::*, monitor::Monitor};
 use std::cell::RefCell;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
@@ -71,6 +72,7 @@ fn buttons() {
         switch(&bench).await;
         failure(&bench).await;
         history(&bench).await;
+        emulator(&bench).await;
         agents(&bench).await;
     });
 }
@@ -138,6 +140,39 @@ async fn history(b: &Bench) {
     m.set_range(1).await;
     let s = m.state();
     assert_eq!((s.range_hours, s.history.as_ref().map(|h| h.samples.len())), (1, Some(1)));
+}
+
+/// A pretend SDK, whose emulator is a script that only waits.
+async fn emulator(b: &Bench) {
+    b.queue("emulator", 15);
+    let (sdk, avds) = (b.folder.join("sdk"), b.folder.join("avds"));
+    for (file, text) in [("emulator/emulator", "exec \"$(dirname \"$0\")/qemu-system-pretend\" \"$@\""),
+                         ("emulator/qemu-system-pretend", "sleep 30"), ("platform-tools/adb", "echo 1")] {
+        let path = sdk.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, format!("#!/bin/sh\n{text}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let device = avds.join("Pixel_9.avd");
+    std::fs::create_dir_all(&device).unwrap();
+    std::fs::write(avds.join("Pixel_9.ini"), format!("path={}\n", device.display())).unwrap();
+    std::fs::write(device.join("config.ini"), "hw.device.name=pixel_9\nimage.sysdir.1=system-images/android-35/google_apis/x86_64/\n").unwrap();
+    std::env::set_var("HEAVY_ANDROID", &sdk);
+    std::env::set_var("ANDROID_AVD_HOME", &avds);
+
+    let (m, told) = monitor();
+    m.read_snapshot().await;
+    assert!(m.state().snapshot.simulators.is_empty());
+    assert!(Command::new(installed()).args(["sim", "get", "--device", "android"]).stdout(Stdio::null()).status().unwrap().success());
+    m.read_snapshot().await;
+    let open = m.state().snapshot.simulators.clone();
+    assert_eq!(open.iter().map(|s| (s.name.as_str(), s.os.as_str())).collect::<Vec<_>>(), [("Pixel_9", "Android 15 (API 35)")]);
+    assert!(open[0].can_keep());
+    assert!(m.keep(&open[0].udid).await);
+    let kept = m.state().snapshot.simulators.clone();
+    assert_eq!((kept.len(), kept[0].state.as_str(), kept[0].can_keep()), (1, "user", false));
+    assert!(told.borrow().is_empty());
+    for name in ["HEAVY_ANDROID", "ANDROID_AVD_HOME"] { std::env::remove_var(name) }
 }
 
 /// The command changes agents' settings in the home folder, so this gives it a throwaway one.

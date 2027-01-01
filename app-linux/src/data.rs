@@ -18,6 +18,26 @@ pub struct Snapshot {
     pub groups: Vec<Group>,
     pub active: Vec<Job>,
     pub recent: Vec<Job>,
+    /// Open Android emulators. Missing while an older command is installed.
+    #[serde(default)]
+    pub simulators: Vec<Simulator>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct Simulator {
+    pub udid: String,
+    pub name: String,
+    pub os: String,
+    pub mb: f64,
+    pub state: String,
+    pub opened_by_heavy: bool,
+    /// Who has it, as a ready-made sentence.
+    pub text: String,
+}
+
+impl Simulator {
+    /// Heavy could still close it or lend it out, so the user can claim it.
+    pub fn can_keep(&self) -> bool { self.opened_by_heavy && self.state != "closing" }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]

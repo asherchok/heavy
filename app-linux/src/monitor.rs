@@ -160,6 +160,9 @@ impl Monitor {
     pub async fn turn(&self, on: bool) -> bool { self.act(words(if on { &["on"] } else { &["off", "--user-said-so"] })).await }
     pub async fn keep_free(&self, gb: u32) -> bool { self.act(words(&["reserve", &format!("{gb}G")])).await }
 
+    /// Heavy won't close this emulator or lend it out any more.
+    pub async fn keep(&self, udid: &str) -> bool { self.act(words(&["sim", "keep", udid])).await }
+
     /// Adds Heavy to these agents or takes it out, and remembers the answer.
     pub async fn use_agents(&self, keys: &[String], on: bool) -> bool {
         if keys.is_empty() { return true }
