@@ -2,9 +2,10 @@
 .SYNOPSIS
 Opens the packaged app on this computer with a pretend heavy.exe, photographs every screen and presses its buttons:
   app-windows/try_app.ps1 -App <unpacked folder> -Pretend <heavy.exe> -Out <folder for pictures>
+With -Real instead of -Pretend it sets up the real command from that folder, in a home folder of its own, and runs a job.
 Made for GitHub's computers: it changes the theme and other display settings of whoever runs it.
 #>
-param([Parameter(Mandatory)][string]$App, [Parameter(Mandatory)][string]$Pretend, [Parameter(Mandatory)][string]$Out)
+param([Parameter(Mandatory)][string]$App, [string]$Pretend, [switch]$Real, [Parameter(Mandatory)][string]$Out)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing, System.Windows.Forms
 Add-Type -TypeDefinition @'
@@ -120,11 +121,42 @@ function Theme([string]$theme) {
     foreach ($n in 'AppsUseLightTheme', 'SystemUsesLightTheme') { Set-ItemProperty $key $n $light -Type DWord }
     [Win]::Tell('ImmersiveColorSet'); Start-Sleep 2
 }
+function Shows([string]$part) { # some text on the screen has this in it
+    Until { @($ui::FromHandle($script:window).FindAll($scope::Descendants, [Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -like "*$part*" }).Count -gt 0 } 20
+}
+function Try-Real {
+    $heavy = "$work\home\.local\bin\heavy.exe"
+    New-Item -ItemType Directory -Force "$work\home\.claude" | Out-Null
+    Remove-Item Env:HEAVY_PRETEND
+    Open-App; Photo 'real-setup'
+    Press 'Set up Heavy'
+    Check (Until { (Find 'Memory pressure') } 30) 'The real command is set up'
+    Check ((& $heavy --version) -eq (& "$App\heavy.exe" --version)) 'and it is the one that came with the app'
+    Check (Select-String 'resource manager' "$work\home\.claude\CLAUDE.md" -Quiet) 'Claude Code has the instructions'
+    Check (Select-String 'heavy.exe' "$work\home\.claude\settings.json" -Quiet) 'and the check'
+    Start-Sleep 6; Photo 'real-overview'
+    $job = Start-Process $heavy 'run --mem 0.5G --name real-job -- ping -n 300 127.0.0.1' -PassThru -WindowStyle Hidden
+    [void]$job.Handle # or its exit code is lost
+    $big = Start-Process $heavy 'run --mem 900G --name too-big -- ping -n 1 127.0.0.1' -PassThru -WindowStyle Hidden
+    Press 'Jobs'
+    Check (Shows 'real-job') 'A running job is shown'
+    Check (Shows 'too-big') 'and one that waits'
+    Photo 'real-jobs'
+    Press 'Stop…'; Press 'Stop the job'
+    Check ($job.WaitForExit(30000) -and $job.ExitCode -eq 130) "Stopping ends the real job (exit code $($job.ExitCode))"
+    Press 'Everything else'; Start-Sleep 1; Photo 'real-other'
+    Press 'History'; Start-Sleep 1; Photo 'real-history'
+    Press 'Settings'; Photo 'real-settings'
+    Close-App
+    if (-not $big.HasExited) { $big.Kill() }
+}
 
 try {
+    if (-not $Real -and -not $Pretend) { throw 'Give it -Pretend <heavy.exe> or -Real' }
     try { Set-DisplayResolution -Width 1600 -Height 1000 -Force } catch { 'The screen keeps its size' }
     "$([Environment]::OSVersion.VersionString), $([Windows.Forms.SystemInformation]::VirtualScreen.Size), $([Runtime.InteropServices.RuntimeInformation]::OSArchitecture)"
     Remove-Item "$env:LOCALAPPDATA\heavy-app" -Recurse -ErrorAction Ignore
+    if ($Real) { Try-Real } else {
     $screens = [ordered]@{ overview = 'Overview'; ai = 'AI work'; other = 'Everything else'; jobs = 'Jobs'; history = 'History'; report = 'Report a problem'; settings = 'Settings' }
     Install $true
     Theme 'light'
@@ -227,6 +259,7 @@ try {
     [Win]::SetContrast($true); Start-Sleep 3
     foreach ($s in 'overview', 'jobs') { Open-App $s; Photo "contrast-$s"; Close-App }
     [Win]::SetContrast($false)
+    }
 }
 catch {
     "FAILED  $_`n$($_.ScriptStackTrace)"

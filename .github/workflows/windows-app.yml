@@ -1,10 +1,10 @@
-# Builds the Windows app, tests it, and photographs every screen against a pretend `heavy`.
+# Builds the Windows app, tests it, tries it with the real command, and photographs every screen against a pretend one.
 name: Windows app
 on:
   push:
     branches: [windows-app]
   pull_request:
-    paths: ['app-windows/**', Cargo.toml, .github/workflows/windows-app.yml]
+    paths: ['app-windows/**', 'src/**', Cargo.toml, .github/workflows/windows-app.yml]
 permissions:
   contents: read
 concurrency:
@@ -34,9 +34,9 @@ jobs:
         run: dotnet test app-windows/Heavy.Tests -c Release
         env:
           HEAVY_TEST_COMMAND: ${{ github.workspace }}\pretend\heavy.exe
-      # TODO: once the real command builds on Windows, give package.ps1 that one instead of the pretend one.
+      - run: cargo build --release --locked
       - name: Package the app
-        run: app-windows/package.ps1 -Heavy pretend/heavy.exe -Out packed
+        run: app-windows/package.ps1 -Heavy target/release/heavy.exe -Out packed
       - uses: actions/upload-artifact@v7
         with: { name: 'windows-app-${{ matrix.arch }}', path: packed/, if-no-files-found: error }
       - uses: actions/upload-artifact@v7
@@ -64,9 +64,13 @@ jobs:
           $key = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\heavy-app.exe'
           New-Item $key -Force | Out-Null
           Set-ItemProperty $key DumpFolder "$env:GITHUB_WORKSPACE\dumps"; Set-ItemProperty $key DumpType 2 -Type DWord
-      - name: Open every screen and press the buttons
+      - name: Set up the real command with the app, and stop a real job
         run: |
           Expand-Archive packed/*.zip unpacked
+          app-windows/try_app.ps1 -App unpacked/Heavy -Real -Out pictures
+      - name: Open every screen and press the buttons
+        run: |
+          Copy-Item pretend/heavy.exe unpacked/Heavy/heavy.exe -Force
           app-windows/try_app.ps1 -App unpacked/Heavy -Pretend pretend/heavy.exe -Out pictures
       - uses: actions/upload-artifact@v7
         if: always()

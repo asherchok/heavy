@@ -6,7 +6,7 @@ on:
   push:
     tags: ['v*']
   pull_request:
-    paths: [.github/workflows/release.yml, get.sh, get.ps1, app-macos/build_app.sh, package-mac.sh, app-linux/package.sh, 'app-linux/data/**', app-linux/Cargo.*]
+    paths: [.github/workflows/release.yml, get.sh, get.ps1, app-macos/build_app.sh, package-mac.sh, app-linux/package.sh, 'app-linux/data/**', app-linux/Cargo.*, app-windows/package.ps1]
   workflow_dispatch:
 permissions:
   contents: read
@@ -100,6 +100,11 @@ jobs:
           mkdir out packed && cp target/release/heavy.exe LICENSE README.md out/
           out/heavy.exe --version
           cd out && 7z a -bso0 ../packed/heavy-windows-${{ matrix.arch }}.zip heavy.exe LICENSE README.md
+      - uses: actions/setup-dotnet@v5
+        with: { dotnet-version: 10.0.x }
+      - name: Build the app
+        shell: pwsh
+        run: app-windows/package.ps1 -Heavy out/heavy.exe -Out packed
       - uses: actions/upload-artifact@v7
         with: { name: 'windows-${{ matrix.arch }}', path: packed/, if-no-files-found: error }
   windows-installer:
@@ -237,7 +242,10 @@ jobs:
           **Linux, with the new app:** end that line with `sh -s -- --app`, or install the `.deb` below on Debian or
           Ubuntu. It needs a system from 2024 or later. Servers can use the command alone.
 
-          **Windows 11, or Windows 10 from version 1809, in PowerShell** (the command; installs or updates):
+          **Windows 11, or Windows 10 from version 1809:** unpack `heavy-app-windows-x86_64.zip` (or `arm64`) where you want
+          to keep it, and open `heavy-app.exe`. The app isn't signed yet, so Windows may warn about it.
+
+          **Or only the command, in PowerShell** (installs or updates):
 
           ```powershell
           irm https://github.com/asherchok/heavy/releases/latest/download/get.ps1 | iex
