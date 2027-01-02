@@ -1,0 +1,81 @@
+# Builds the Windows app, tests it, tries it with the real command, and photographs every screen against a pretend one.
+name: Windows app
+on:
+  pull_request:
+    paths: ['app-windows/**', 'src/**', Cargo.toml, .github/workflows/windows-app.yml]
+permissions:
+  contents: read
+concurrency:
+  group: windows-app-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: 1
+  DOTNET_NOLOGO: 1
+jobs:
+  build:
+    name: Build for Windows (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, os: windows-latest }
+          - { arch: arm64, os: windows-11-arm }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v5
+        with: { dotnet-version: 10.0.x }
+      - name: Make the pretend command
+        run: dotnet publish app-windows/PretendHeavy -c Release --use-current-runtime -o pretend
+      - name: Test the logic
+        run: dotnet test app-windows/Heavy.Tests -c Release
+        env:
+          HEAVY_TEST_COMMAND: ${{ github.workspace }}\pretend\heavy.exe
+      - run: cargo build --release --locked
+      - name: Package the app
+        run: app-windows/package.ps1 -Heavy target/release/heavy.exe -Out packed
+      - uses: actions/upload-artifact@v7
+        with: { name: 'windows-app-${{ matrix.arch }}', path: packed/, if-no-files-found: error }
+      - uses: actions/upload-artifact@v7
+        with: { name: 'pretend-${{ matrix.arch }}', path: pretend/heavy.exe, if-no-files-found: error }
+  look:
+    name: Try it on ${{ matrix.name }}
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Windows Server 2025, os: windows-latest, arch: x86_64 } # the same Windows as 11 24H2
+          - { name: Windows Server 2022, os: windows-2022, arch: x86_64 } # the closest GitHub has to Windows 10
+          - { name: Windows 11 on ARM, os: windows-11-arm, arch: arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { name: 'windows-app-${{ matrix.arch }}', path: packed }
+      - uses: actions/download-artifact@v8
+        with: { name: 'pretend-${{ matrix.arch }}', path: pretend }
+      - name: Keep crash dumps
+        run: |
+          $key = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\heavy-app.exe'
+          New-Item $key -Force | Out-Null
+          Set-ItemProperty $key DumpFolder "$env:GITHUB_WORKSPACE\dumps"; Set-ItemProperty $key DumpType 2 -Type DWord
+      - name: Set up the real command with the app, and stop a real job
+        run: |
+          Expand-Archive packed/*.zip unpacked
+          app-windows/try_app.ps1 -App unpacked/Heavy -Real -Out pictures
+      - name: Open every screen and press the buttons
+        run: |
+          Copy-Item pretend/heavy.exe unpacked/Heavy/heavy.exe -Force
+          app-windows/try_app.ps1 -App unpacked/Heavy -Pretend pretend/heavy.exe -Out pictures
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with: { name: 'pictures-${{ matrix.os }}', path: pictures/ }
+      - name: Explain a crash
+        if: always()
+        run: |
+          $cdb = Get-Item 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe', 'C:\Program Files (x86)\Windows Kits\10\Debuggers\arm64\cdb.exe' -ErrorAction Ignore | Select-Object -First 1
+          "debugger: $cdb"
+          foreach ($d in Get-ChildItem dumps -Filter *.dmp -ErrorAction Ignore | Select-Object -First 2) { & $cdb -z $d.FullName -y 'srv*C:\symbols*https://msdl.microsoft.com/download/symbols' -c '.ecxr; kn 40; q' | Select-Object -Last 60 }

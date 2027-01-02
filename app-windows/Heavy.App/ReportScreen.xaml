@@ -1,0 +1,29 @@
+<UserControl x:Class="HeavyApp.ReportScreen"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:local="using:HeavyApp">
+    <ScrollViewer Style="{StaticResource Page}" AutomationProperties.Name="Report a problem">
+        <StackPanel Padding="24,4,24,24" Spacing="16" MaxWidth="1000">
+            <TextBox x:Name="Note" Header="What went wrong?" PlaceholderText="What you expected, and what happened instead" AcceptsReturn="True" TextWrapping="Wrap"
+                MinHeight="110" MaxHeight="220" ScrollViewer.VerticalScrollBarVisibility="Auto" />
+            <local:FlowPanel Gap="16">
+                <ComboBox x:Name="When" Header="When?" SelectedIndex="0" MinWidth="220" SelectionChanged="WhenChosen">
+                    <ComboBoxItem Content="In the last 2 hours" />
+                    <ComboBoxItem Content="Around a certain time" />
+                </ComboBox>
+                <TimePicker x:Name="Time" Header="Time" Visibility="Collapsed" />
+            </local:FlowPanel>
+            <TextBlock Style="{StaticResource DimBody}" Text="Names, folders, commands and chats are left out. Nothing is sent." />
+            <Button x:Name="MakeButton" Content="Make report" Style="{StaticResource AccentButtonStyle}" Click="Make" />
+            <InfoBar x:Name="Problem" Severity="Error" IsClosable="False" />
+            <StackPanel x:Name="Result" Spacing="12" Visibility="Collapsed">
+                <TextBlock Text="Read it through before you share it. You can edit it here." Style="{StaticResource Heading}" />
+                <TextBox x:Name="Report" AcceptsReturn="True" TextWrapping="Wrap" FontFamily="Consolas" Height="260" IsSpellCheckEnabled="False"
+                    ScrollViewer.VerticalScrollBarVisibility="Auto" AutomationProperties.Name="Report" />
+                <local:FlowPanel>
+                    <Button x:Name="CopyButton" Content="Copy" Click="Copy" />
+                    <Button x:Name="SaveButton" Content="Save…" Click="Save" />
+                    <TextBlock x:Name="Done" Style="{StaticResource DimBody}" Margin="0,6,0,0" AutomationProperties.LiveSetting="Polite" />
+                </local:FlowPanel>
+            </StackPanel>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

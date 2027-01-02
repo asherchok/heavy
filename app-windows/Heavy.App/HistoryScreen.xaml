@@ -1,0 +1,28 @@
+<UserControl x:Class="HeavyApp.HistoryScreen"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:local="using:HeavyApp">
+    <ScrollViewer Style="{StaticResource Page}" AutomationProperties.Name="History">
+        <StackPanel Padding="24,4,24,24" Spacing="16" MaxWidth="1000">
+            <SelectorBar x:Name="Ranges" AutomationProperties.Name="Range" Margin="-12,0,0,0" SelectionChanged="RangeChosen">
+                <SelectorBarItem Text="1 hour" Tag="1" />
+                <SelectorBarItem Text="6 hours" Tag="6" />
+                <SelectorBarItem Text="24 hours" Tag="24" IsSelected="True" />
+                <SelectorBarItem Text="7 days" Tag="168" />
+            </SelectorBar>
+            <Border Style="{StaticResource Card}"><StackPanel Spacing="12">
+                <TextBlock Text="Memory over time" Style="{StaticResource Heading}" />
+                <local:MemoryChart x:Name="Chart" Height="300" />
+            </StackPanel></Border>
+            <Border Style="{StaticResource Card}"><StackPanel Spacing="12">
+                <TextBlock Text="Highest use in this period" Style="{StaticResource Heading}" />
+                <Grid x:Name="Peaks" ColumnSpacing="12" RowSpacing="6">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                </Grid>
+            </StackPanel></Border>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>
