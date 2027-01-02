@@ -19,12 +19,15 @@
                     <SolidColorBrush x:Key="SeriesOther" Color="#00A888" />
                 </ResourceDictionary>
                 <ResourceDictionary x:Key="HighContrast">
-                    <SolidColorBrush x:Key="SeriesAI" Color="{ThemeResource SystemColorHighlightColor}" />
-                    <SolidColorBrush x:Key="SeriesJobs" Color="{ThemeResource SystemColorHotlightColor}" />
+                    <SolidColorBrush x:Key="SeriesAI" Color="{ThemeResource SystemColorWindowTextColor}" />
+                    <SolidColorBrush x:Key="SeriesJobs" Color="{ThemeResource SystemColorHighlightColor}" />
                     <SolidColorBrush x:Key="SeriesOther" Color="{ThemeResource SystemColorGrayTextColor}" />
                 </ResourceDictionary>
             </ResourceDictionary.ThemeDictionaries>
 
+            <Style x:Key="PlainWindow" TargetType="Grid">
+                <Setter Property="Background" Value="{ThemeResource SolidBackgroundFillColorBaseBrush}" />
+            </Style>
             <Style x:Key="Card" TargetType="Border">
                 <Setter Property="Background" Value="{ThemeResource CardBackgroundFillColorDefaultBrush}" />
                 <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeColorDefaultBrush}" />

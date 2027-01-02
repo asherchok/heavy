@@ -73,6 +73,12 @@ function Photo([string]$name) {
     $dc = $g.GetHdc(); [void][Win]::PrintWindow($script:window, $dc, 2); $g.ReleaseHdc($dc); $g.Dispose()
     $picture.Save("$Out\$name.png"); $picture.Dispose()
 }
+# Whether the window's own background, beside the first screen's name, has the brightness of the theme.
+function Suits([string]$name, [string]$theme) {
+    $picture = [Drawing.Bitmap]::new("$Out\$name.png")
+    $light = $picture.GetPixel(200, [int]($picture.Height / 2)).GetBrightness(); $picture.Dispose()
+    Check (($light -gt 0.5) -eq ($theme -eq 'light')) "'$name' has a $theme background"
+}
 function Desktop([string]$name) {
     $all = [Windows.Forms.SystemInformation]::VirtualScreen
     $picture = [Drawing.Bitmap]::new($all.Width, $all.Height)
@@ -119,21 +125,18 @@ try {
     Check ((Get-Content "$env:HEAVY_PRETEND\asked.txt") -join ',' -eq 'on --app-opened') 'Opening the app changes nothing by itself'
     foreach ($theme in 'light', 'dark') {
         if ($theme -eq 'dark') { Theme 'dark' } # while it is open
-        foreach ($s in $screens.GetEnumerator()) { Press $s.Value; Start-Sleep 1; Photo "$theme-$($s.Key)"; if ($theme -eq 'light') { Names $s.Value } }
+        foreach ($s in $screens.GetEnumerator()) { Press $s.Value; Start-Sleep 1; Photo "$theme-$($s.Key)"; Suits "$theme-$($s.Key)" $theme; if ($theme -eq 'light') { Names $s.Value } }
     }
     Desktop 'dark-desktop'
     Theme 'light'
     Close-App
-    foreach ($plain in $null, '1') {
-        $env:HEAVY_APP_PLAIN = $plain
-        foreach ($try in 1..3) {
-            Open-App 'settings'
-            foreach ($i in 1..8) { if (-not $script:process.HasExited) { Theme ('dark', 'light')[$i % 2] } }
-            Check (-not $script:process.HasExited) "Survives changes of theme (plain: $plain, try $try)"
-            Close-App
-        }
+    # It crashed once inside Windows' own drawing code around a change of theme, and never since.
+    foreach ($try in 1..3) {
+        Open-App 'settings'
+        foreach ($i in 1..8) { if (-not $script:process.HasExited) { Theme ('dark', 'light')[$i % 2] } }
+        Check (-not $script:process.HasExited) "Survives changes of theme (try $try)"
+        Close-App
     }
-    $env:HEAVY_APP_PLAIN = $null; Theme 'light'
 
     # The narrow window.
     foreach ($s in 'overview', 'jobs', 'history', 'settings') { Close-App; Open-App $s; Size 400 720; Photo "narrow-$s" }
@@ -182,11 +185,10 @@ try {
     $at = [Windows.Forms.SystemInformation]::VirtualScreen
     [void][Win]::PostMessage($cat, 0x8001, [IntPtr](($at.Width - 300) + (($at.Height - 60) -shl 16)), [IntPtr]0x7B)
     Start-Sleep 2; Desktop 'light-menu'
-    $quit = $ui::RootElement.FindFirst($scope::Descendants, [Windows.Automation.AndCondition]::new(
-        [Windows.Automation.PropertyCondition]::new($ui::NameProperty, 'Quit Heavy'), [Windows.Automation.PropertyCondition]::new($ui::ControlTypeProperty, [Windows.Automation.ControlType]::MenuItem)))
-    Check ($null -ne $quit) 'Its menu opens'
-    if ($quit) {
-        $quit.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    $menu = [Win]::Of($script:process.Id, '#32768')
+    Check ($menu -ne 0 -and [Win]::IsWindowVisible($menu)) 'Its menu opens'
+    if ($menu -ne 0) {
+        foreach ($key in 0x26, 0x0D) { [void][Win]::PostMessage($cat, 0x100, [IntPtr]$key, [IntPtr]1); Start-Sleep -Milliseconds 500 } # up to the last line, Enter
         [void](Until { Find 'Turn it off' }); Start-Sleep 1; Photo 'light-quit'
         Press 'Turn it off'
         Check ($script:process.WaitForExit(15000)) 'Quitting ends the app'

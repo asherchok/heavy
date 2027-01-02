@@ -22,9 +22,11 @@ public sealed partial class MainWindow : Window
         SetTitleBar(Bar);
         AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "Assets", "Heavy.ico"));
         AppWindow.TitleBar.PreferredTheme = TitleBarTheme.UseDefaultAppMode;
-        // Windows 10 has no Mica, and a window without a background there would be black.
-        if (MicaController.IsSupported() && Environment.GetEnvironmentVariable("HEAVY_APP_PLAIN") is null) SystemBackdrop = new MicaBackdrop();
-        else Root.Background = (Brush)Application.Current.Resources["ApplicationPageBackgroundThemeBrush"];
+        // Windows 10 has no Mica. A style follows the theme when it changes; a brush looked up here would not.
+        if (MicaController.IsSupported()) SystemBackdrop = new MicaBackdrop();
+        else Root.Style = (Style)Application.Current.Resources["PlainWindow"];
+        // Room for "Report a problem" in larger text.
+        Nav.OpenPaneLength *= 1 + (new Windows.UI.ViewManagement.UISettings().TextScaleFactor - 1) / 3;
         SetSize();
         AppWindow.Closing += (_, e) =>
         {
