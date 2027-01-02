@@ -6,7 +6,7 @@ on:
   push:
     tags: ['v*']
   pull_request:
-    paths: [.github/workflows/release.yml, get.sh, app-macos/build_app.sh, package-mac.sh, app-linux/package.sh, 'app-linux/data/**', app-linux/Cargo.*]
+    paths: [.github/workflows/release.yml, get.sh, get.ps1, app-macos/build_app.sh, package-mac.sh, app-linux/package.sh, 'app-linux/data/**', app-linux/Cargo.*]
   workflow_dispatch:
 permissions:
   contents: read
@@ -81,6 +81,62 @@ jobs:
           hdiutil detach "$RUNNER_TEMP/disk"
       - uses: actions/upload-artifact@v7
         with: { name: mac, path: packed/, if-no-files-found: error }
+  windows:
+    name: Build for Windows (${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - { arch: x86_64, os: windows-latest }
+          - { arch: arm64, os: windows-11-arm }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          cargo build --release --locked
+          mkdir out packed && cp target/release/heavy.exe LICENSE README.md out/
+          out/heavy.exe --version
+          cd out && 7z a -bso0 ../packed/heavy-windows-${{ matrix.arch }}.zip heavy.exe LICENSE README.md
+      - uses: actions/upload-artifact@v7
+        with: { name: 'windows-${{ matrix.arch }}', path: packed/, if-no-files-found: error }
+  windows-installer:
+    name: Try the installer (${{ matrix.os }}, ${{ matrix.shell }})
+    needs: windows
+    strategy:
+      matrix:
+        os: [windows-latest, windows-11-arm]
+        shell: [powershell, pwsh] # the PowerShell that comes with Windows, and the newer one
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { path: files, pattern: 'windows-*', merge-multiple: true }
+      - name: Install
+        run: |
+          Get-ChildItem files\*.zip | ForEach-Object { "$((Get-FileHash $_).Hash.ToLower())  $($_.Name)" } | Set-Content files\SHA256SUMS
+          New-Item -ItemType Directory -Force "$env:USERPROFILE\.claude" | Out-Null
+          $env:HEAVY_FROM = ([uri]"$PWD\files").AbsoluteUri
+          Get-Content get.ps1 -Raw | Invoke-Expression
+          Get-Content get.ps1 -Raw | Invoke-Expression
+          heavy run --mem 1G -- cmd /c echo works
+          if ($LASTEXITCODE) { throw 'The job failed' }
+          if (-not (Select-String 'resource manager' "$env:USERPROFILE\.claude\CLAUDE.md")) { throw 'No rules' }
+          $mine = @([Environment]::GetEnvironmentVariable('Path', 'User').Split(';') | Where-Object { $_ -like '*\.local\bin' })
+          if ($mine.Count -ne 1) { throw "PATH has it $($mine.Count) times" }
+      - name: A changed file must be refused
+        run: |
+          Get-ChildItem files\*.zip | ForEach-Object { Add-Content $_ tampered }
+          $env:HEAVY_FROM = ([uri]"$PWD\files").AbsoluteUri
+          $refused = $false
+          try { Get-Content get.ps1 -Raw | Invoke-Expression } catch { $refused = "$_" -like "*isn't the file that was published*" }
+          if (-not $refused) { throw 'It installed a changed file' }
   installer:
     name: Try the installer (${{ matrix.os }})
     needs: [linux, mac]
@@ -119,7 +175,7 @@ jobs:
           done
   release:
     name: Sign and publish
-    needs: [test, linux, mac, installer]
+    needs: [test, linux, mac, installer, windows, windows-installer]
     if: github.event_name != 'pull_request'
     runs-on: macos-26
     timeout-minutes: 60
@@ -167,7 +223,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          cp get.sh files/ && cd files
+          cp get.sh get.ps1 files/ && cd files
           shasum -a 256 heavy-* Heavy.dmg > SHA256SUMS
           cat > ../notes.md <<'N'
           **Mac:** open `Heavy.dmg` and drag Heavy to Applications.
@@ -180,6 +236,12 @@ jobs:
 
           **Linux, with the new app:** end that line with `sh -s -- --app`, or install the `.deb` below on Debian or
           Ubuntu. It needs a system from 2024 or later. Servers can use the command alone.
+
+          **Windows 11, or Windows 10 from version 1809, in PowerShell** (the command; installs or updates):
+
+          ```powershell
+          irm https://github.com/asherchok/heavy/releases/latest/download/get.ps1 | iex
+          ```
           N
           beta=
           # Not marked as a pre-release: the download links and the app's update check would skip it.
@@ -187,5 +249,5 @@ jobs:
             beta=' (beta)'
             printf '\nHeavy is in beta. If something goes wrong, please open an issue.\n' >> ../notes.md ;;
           esac
-          gh release create "$GITHUB_REF_NAME" heavy-* Heavy.dmg get.sh SHA256SUMS --verify-tag --title "Heavy ${GITHUB_REF_NAME#v}$beta" \
+          gh release create "$GITHUB_REF_NAME" heavy-* Heavy.dmg get.sh get.ps1 SHA256SUMS --verify-tag --title "Heavy ${GITHUB_REF_NAME#v}$beta" \
             --notes-file ../notes.md --generate-notes

@@ -15,7 +15,6 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::Write;
-use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
@@ -1106,8 +1105,8 @@ fn tidy(cfg: &Config) -> Res<i32> {
 
 /// Its own process group, so it outlives the command and session that started it.
 fn start_tidy() -> Res<()> {
-    Command::new(std::env::current_exe()?).args(["sim", "tidy"]).process_group(0)
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+    sys::start_apart(Command::new(std::env::current_exe()?).args(["sim", "tidy"])
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()))?;
     Ok(())
 }
 
