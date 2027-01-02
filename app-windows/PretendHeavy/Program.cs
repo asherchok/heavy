@@ -56,6 +56,16 @@ if (args is ["install", ..])
 }
 return 0;
 
+// Opening the app undoes only the "off" of quitting it, as in the real command.
+bool IsOn()
+{
+    var off = "";
+    foreach (var a in asked)
+        if (a == "on" || a == "on --app-opened" && off.Contains("--until-app-opens")) off = "";
+        else if (a == "off" || a.StartsWith("off ")) off = a;
+    return off == "";
+}
+
 bool Was(string start) => asked.Any(a => (a + " ").StartsWith(start + " "));
 
 JsonObject Job(int id, string name, string folderName, string session, string state, double mem, double peak, double minutesAgo,
@@ -129,7 +139,7 @@ JsonObject Snapshot()
         ["version"] = Environment.GetEnvironmentVariable("HEAVY_PRETEND_VERSION") ?? version, ["time"] = now,
         ["available_mb"] = mood is "calm" or "empty" ? 21504 : 10035, ["total_mb"] = 32540, ["pressure"] = mood is "calm" or "empty" ? 1 : 2, ["swap_mb"] = empty ? 0 : 2355,
         ["reserve_mb"] = 1024 * (asked.LastOrDefault(a => a.StartsWith("reserve ")) is { } r ? int.Parse(r[8..^1]) : 3),
-        ["enabled"] = asked.LastOrDefault(a => a is "on" or "off" || a.StartsWith("off ")) is null or "on",
+        ["enabled"] = IsOn(),
         ["groups"] = new JsonArray([.. groups]),
         ["simulators"] = empty ? new JsonArray() : new JsonArray(
             new JsonObject { ["udid"] = "Pixel_9", ["serial"] = "emulator-5554", ["name"] = "Pixel_9", ["os"] = "Android 15 (API 35)", ["mb"] = 3482,

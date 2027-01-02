@@ -102,6 +102,13 @@ function Press([string]$name, [string]$help = '') {
     }
     throw "'$name' can't be pressed"
 }
+function Is-On { # what the switch shows
+    foreach ($e in All 'Heavy') {
+        $pattern = $null
+        if ($e.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern, [ref]$pattern)) { return $pattern.Current.ToggleState -eq 'On' }
+    }
+    throw "Couldn't find the switch"
+}
 function Names([string]$screen) {
     $focusable = [Windows.Automation.PropertyCondition]::new($ui::IsKeyboardFocusableProperty, $true)
     $bare = @($ui::FromHandle($script:window).FindAll($scope::Descendants, $focusable) | Where-Object { -not $_.Current.Name } | ForEach-Object { "$($_.Current.ControlType.ProgrammaticName) $($_.Current.AutomationId)" })
@@ -133,7 +140,7 @@ try {
     # It crashed once inside Windows' own drawing code around a change of theme, and never since.
     foreach ($try in 1..3) {
         Open-App 'settings'
-        foreach ($i in 1..8) { if (-not $script:process.HasExited) { Theme ('dark', 'light')[$i % 2] } }
+        foreach ($i in 1..8) { if (-not $script:process.HasExited) { Theme ('light', 'dark')[$i % 2] } }
         Check (-not $script:process.HasExited) "Survives changes of theme (try $try)"
         Close-App
     }
@@ -195,7 +202,10 @@ try {
         Check (Asked 'off --until-app-opens --user-said-so') 'and turns Heavy off until it opens again'
     }
     Close-App
-    Open-App; Check (Asked 'on --app-opened') 'Opening the app turns Heavy on again'; Close-App
+    Open-App; Check (Until { Is-On }) 'Opening the app turns Heavy on again'
+    Press 'Heavy'; Check (Until { -not (Is-On) }) 'Heavy is off by the switch'; Close-App
+    Open-App; Start-Sleep 3; Check (-not (Is-On)) 'and stays off when the app opens again'
+    Press 'Heavy'; Check (Until { Is-On }) 'until the switch turns it on'; Close-App
 
     # No jobs, no history, a broken command, and the first start.
     foreach ($s in 'overview', 'jobs', 'history') { Open-App $s 'empty'; Photo "light-empty-$s"; Close-App }
