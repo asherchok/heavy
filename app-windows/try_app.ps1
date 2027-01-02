@@ -137,18 +137,21 @@ function Try-Real {
     Start-Sleep 6; Photo 'real-overview'
     $job = Start-Process $heavy 'run --mem 0.5G --name real-job -- ping -n 300 127.0.0.1' -PassThru -WindowStyle Hidden
     [void]$job.Handle # or its exit code is lost
-    $big = Start-Process $heavy 'run --mem 900G --name too-big -- ping -n 1 127.0.0.1' -PassThru -WindowStyle Hidden
     Press 'Jobs'
     Check (Shows 'real-job') 'A running job is shown'
-    Check (Shows 'too-big') 'and one that waits'
+    $next = Start-Process $heavy 'run --mem 0.5G --exclusive --name next-job -- ping -n 1 127.0.0.1' -PassThru -WindowStyle Hidden
+    [void]$next.Handle
+    Check (Shows 'next-job') 'and one that waits for it'
+    Check (-not $next.HasExited) 'which has not run yet'
     Photo 'real-jobs'
     Press 'Stop…'; Press 'Stop the job'
     Check ($job.WaitForExit(30000) -and $job.ExitCode -eq 130) "Stopping ends the real job (exit code $($job.ExitCode))"
+    Check ($next.WaitForExit(60000) -and $next.ExitCode -eq 0) "and then the waiting one runs (exit code $($next.ExitCode))"
     Press 'Everything else'; Start-Sleep 1; Photo 'real-other'
     Press 'History'; Start-Sleep 1; Photo 'real-history'
     Press 'Settings'; Photo 'real-settings'
     Close-App
-    if (-not $big.HasExited) { $big.Kill() }
+    foreach ($p in $job, $next) { if (-not $p.HasExited) { $p.Kill() } }
 }
 
 try {
